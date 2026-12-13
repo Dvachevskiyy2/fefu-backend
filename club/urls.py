@@ -16,6 +16,7 @@ urlpatterns = [
     path("bookings/<str:item_id>", api.booking),
     path("bookings/<str:item_id>/complete", api.booking_action, {"action": "complete"}),
     path("bookings/<str:item_id>/cancel", api.booking_action, {"action": "cancel"}),
+    path("bookings/<str:item_id>/move", api.move_booking),
 ]
 
 handler400 = views.bad_request

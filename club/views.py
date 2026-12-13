@@ -150,9 +150,14 @@ class GameClubViews:
     @endpoint
     def bookings(self, request):
         if request.method == "GET":
-            params = read_filters(request, {"status", "computer_id"})
+            params = read_filters(request, {"status", "computer_id", "include"})
             computer_id = parse_id(params["computer_id"]) if "computer_id" in params else None
-            return self.respond(self.service.filter_bookings, params.get("status"), computer_id)
+            include = params.get("include")
+            if include not in (None, "computer"):
+                raise RequestError(400, "Допустимое значение include: computer")
+            return self.respond(
+                self.service.filter_bookings, params.get("status"), computer_id, include == "computer"
+            )
         if request.method == "POST":
             data = read_fields(request, {"computer_id", "customer_name", "hours"})
             return self.respond(
@@ -177,6 +182,14 @@ class GameClubViews:
         if request.method == "DELETE":
             return self.respond(self.service.delete_booking, booking_id, message="Бронирование удалено")
         return method_not_allowed("GET", "PATCH", "DELETE")
+
+    @endpoint
+    def move_booking(self, request, item_id):
+        if request.method != "POST":
+            return method_not_allowed("POST")
+        booking_id = parse_id(item_id)
+        data = read_fields(request, {"computer_id"})
+        return self.respond(self.service.move_booking, booking_id, data["computer_id"])
 
     @endpoint
     def booking_action(self, request, item_id, action):

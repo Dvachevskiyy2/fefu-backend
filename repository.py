@@ -21,3 +21,23 @@ class InMemoryRepository:
 
     def delete(self, item_id):
         del self._items[item_id]
+
+
+class InMemoryBookingRepository(InMemoryRepository):
+    def __init__(self, model, computers):
+        super().__init__(model)
+        self._computers = computers
+
+    def list_filtered(self, status=None, computer_id=None):
+        return [
+            booking
+            for booking in self.list()
+            if (status is None or booking.status == status)
+            and (computer_id is None or booking.computer_id == computer_id)
+        ]
+
+    def list_with_computers(self, status=None, computer_id=None):
+        return [
+            (booking, self._computers.get(booking.computer_id))
+            for booking in self.list_filtered(status, computer_id)
+        ]

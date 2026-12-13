@@ -48,6 +48,7 @@ class BookingRepository(DatabaseRepository):
     def to_domain(row):
         booking = Booking(row.pk, row.computer_id, row.customer_name, row.hours, row.total_price)
         booking.status = row.status
+        booking.transfer_count = row.transfer_count
         return booking
 
     def create(self, computer_id, customer_name, hours, total_price):
@@ -62,5 +63,21 @@ class BookingRepository(DatabaseRepository):
             customer_name=booking.customer_name,
             hours=booking.hours,
             total_price=booking.total_price,
+            transfer_count=booking.transfer_count,
             status=booking.status,
         )
+
+    def _filtered_rows(self, status, computer_id):
+        rows = self.table.objects.order_by("pk")
+        if status is not None:
+            rows = rows.filter(status=status)
+        if computer_id is not None:
+            rows = rows.filter(computer_id=computer_id)
+        return rows
+
+    def list_filtered(self, status=None, computer_id=None):
+        return [self.to_domain(row) for row in self._filtered_rows(status, computer_id)]
+
+    def list_with_computers(self, status=None, computer_id=None):
+        rows = self._filtered_rows(status, computer_id).select_related("computer")
+        return [(self.to_domain(row), ComputerRepository.to_domain(row.computer)) for row in rows]

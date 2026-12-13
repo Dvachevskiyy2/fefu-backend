@@ -32,4 +32,5 @@ class Booking:
         self.customer_name = customer_name
         self.hours = hours
         self.total_price = total_price
+        self.transfer_count = 0
         self.status = "Активно"

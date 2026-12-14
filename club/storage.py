@@ -13,9 +13,6 @@ class DatabaseRepository:
         row = rows.filter(pk=item_id).first()
         return None if row is None else self.to_domain(row)
 
-    def list(self):
-        return [self.to_domain(row) for row in self.table.objects.order_by("pk")]
-
     def delete(self, item_id):
         self.table.objects.filter(pk=item_id).delete()
 
@@ -25,15 +22,18 @@ class ComputerRepository(DatabaseRepository):
 
     @staticmethod
     def to_domain(row):
-        computer = Computer(row.pk, row.name, row.type)
-        computer.status = row.status
-        return computer
+        return Computer(row.pk, row.name, row.type, row.status)
 
     def create(self, name, computer_type):
-        computer = Computer(None, name, computer_type)
-        row = self.table.objects.create(name=computer.name, type=computer.type, status=computer.status)
-        computer.id = row.pk
-        return computer
+        return self.to_domain(self.table.objects.create(name=name, type=computer_type))
+
+    def list_filtered(self, computer_type=None, status=None):
+        rows = self.table.objects.order_by("pk")
+        if computer_type is not None:
+            rows = rows.filter(type=computer_type)
+        if status is not None:
+            rows = rows.filter(status=status)
+        return [self.to_domain(row) for row in rows]
 
     def save(self, computer):
         self.table.objects.filter(pk=computer.id).update(
@@ -46,10 +46,10 @@ class BookingRepository(DatabaseRepository):
 
     @staticmethod
     def to_domain(row):
-        booking = Booking(row.pk, row.computer_id, row.customer_name, row.hours, row.total_price)
-        booking.status = row.status
-        booking.transfer_count = row.transfer_count
-        return booking
+        return Booking(
+            row.pk, row.computer_id, row.customer_name, row.hours, row.total_price,
+            transfer_count=row.transfer_count, status=row.status,
+        )
 
     def create(self, computer_id, customer_name, hours, total_price):
         row = self.table.objects.create(
@@ -77,6 +77,9 @@ class BookingRepository(DatabaseRepository):
 
     def list_filtered(self, status=None, computer_id=None):
         return [self.to_domain(row) for row in self._filtered_rows(status, computer_id)]
+
+    def exists_for_computer(self, computer_id):
+        return self.table.objects.filter(computer_id=computer_id).exists()
 
     def list_with_computers(self, status=None, computer_id=None):
         rows = self._filtered_rows(status, computer_id).select_related("computer")

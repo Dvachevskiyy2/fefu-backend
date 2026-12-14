@@ -3,7 +3,7 @@ import re
 from functools import wraps
 
 from django.conf import settings
-from django.db import IntegrityError
+from django.db import IntegrityError, OperationalError
 from django.http import JsonResponse, UnreadablePostError
 
 from models import Booking, Computer, ValidationError
@@ -29,6 +29,8 @@ def endpoint(view):
             return JsonResponse({"error": str(error)}, status=400)
         except IntegrityError:
             return JsonResponse({"error": "Изменение нарушает целостность данных"}, status=409)
+        except OperationalError:
+            return JsonResponse({"error": "База данных временно недоступна"}, status=503)
 
     return wrapped
 

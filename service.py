@@ -1,7 +1,7 @@
-from contextlib import nullcontext
+from dataclasses import replace
 from functools import wraps
 
-from models import COMPUTER_TYPES, ValidationError
+from models import ValidationError, validate_computer_type
 
 
 class NotFoundError(ValueError):
@@ -28,9 +28,9 @@ def validate_name(name, field_name):
         raise ValidationError(f"{field_name} содержит недопустимые символы")
 
 
-def validate_computer_id(computer_id):
-    if type(computer_id) is not int or computer_id <= 0:
-        raise ValidationError("ID компьютера должен быть положительным целым числом")
+def validate_id(item_id):
+    if type(item_id) is not int or item_id <= 0:
+        raise ValidationError("ID должен быть положительным целым числом")
 
 
 def validate_hours(hours, computer):
@@ -41,7 +41,7 @@ def validate_hours(hours, computer):
 
 
 class GameClubService:
-    def __init__(self, computers, bookings, transaction=nullcontext):
+    def __init__(self, computers, bookings, transaction):
         self._computers = computers
         self._bookings = bookings
         self._transaction = transaction
@@ -49,11 +49,11 @@ class GameClubService:
     @atomic_operation
     def create_computer(self, name, computer_type):
         validate_name(name, "Имя компьютера")
+        validate_computer_type(computer_type)
         return self._computers.create(name, computer_type)
 
     @atomic_operation
     def create_booking(self, computer_id, customer_name, hours):
-        validate_computer_id(computer_id)
         computer = self.get_computer(computer_id)
 
         if computer.status != "Доступен":
@@ -65,13 +65,12 @@ class GameClubService:
 
         total_price = hours * computer.hourly_price
         booking = self._bookings.create(computer_id, customer_name, hours, total_price)
-        computer.status = "Занят"
-        self._computers.save(computer)
+        self._computers.save(replace(computer, status="Занят"))
         return booking
 
     @atomic_operation
     def move_booking(self, booking_id, computer_id):
-        validate_computer_id(computer_id)
+        validate_id(computer_id)
         booking = self.get_booking(booking_id)
         if booking.status != "Активно":
             raise ValidationError("Переносить можно только активное бронирование")
@@ -89,13 +88,14 @@ class GameClubService:
             raise ValidationError("Компьютер уже занят")
         validate_hours(booking.hours, target)
 
-        previous.status = "Доступен"
-        target.status = "Занят"
-        booking.computer_id = target.id
-        booking.total_price = booking.hours * target.hourly_price
-        booking.transfer_count += 1
-        self._computers.save(previous)
-        self._computers.save(target)
+        booking = replace(
+            booking,
+            computer_id=target.id,
+            total_price=booking.hours * target.hourly_price,
+            transfer_count=booking.transfer_count + 1,
+        )
+        self._computers.save(replace(previous, status="Доступен"))
+        self._computers.save(replace(target, status="Занят"))
         self._bookings.save(booking)
         return booking
 
@@ -112,44 +112,36 @@ class GameClubService:
             raise ValidationError("Бронирование уже не активно")
 
         computer = self.get_computer(booking.computer_id)
-        booking.status = status
-        computer.status = "Доступен"
+        booking = replace(booking, status=status)
         self._bookings.save(booking)
-        self._computers.save(computer)
+        self._computers.save(replace(computer, status="Доступен"))
         return booking
 
     def get_computer(self, computer_id):
+        validate_id(computer_id)
         computer = self._computers.get(computer_id)
         if computer is None:
             raise NotFoundError("Компьютер не найден")
         return computer
 
     def filter_computers(self, computer_type=None, status=None):
-        if computer_type is not None and (
-            not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES
-        ):
-            raise ValidationError("Неизвестный тип компьютера")
+        if computer_type is not None:
+            validate_computer_type(computer_type)
         if status is not None and status not in ("Доступен", "Занят"):
             raise ValidationError("Неизвестный статус компьютера")
 
-        result = []
-
-        for computer in self._computers.list():
-            if computer_type is not None and computer.type != computer_type:
-                continue
-            if status is not None and computer.status != status:
-                continue
-
-            result.append(computer)
-        return result
+        return self._computers.list_filtered(computer_type, status)
 
     def get_booking(self, booking_id):
+        validate_id(booking_id)
         booking = self._bookings.get(booking_id)
         if booking is None:
             raise NotFoundError("Бронирование не найдено")
         return booking
 
     def filter_bookings(self, status=None, computer_id=None, include_computer=False):
+        if computer_id is not None:
+            validate_id(computer_id)
         if status is not None and status not in ("Активно", "Завершено", "Отменено"):
             raise ValidationError("Неизвестный статус бронирования")
 
@@ -167,10 +159,13 @@ class GameClubService:
         if computer_type is not None:
             if computer.status == "Занят":
                 raise ValidationError("Нельзя менять тип занятого компьютера")
-            computer.set_type(computer_type)
+            validate_computer_type(computer_type)
 
-        if name is not None:
-            computer.name = name
+        computer = replace(
+            computer,
+            name=computer.name if name is None else name,
+            type=computer.type if computer_type is None else computer_type,
+        )
 
         self._computers.save(computer)
         return computer
@@ -184,13 +179,11 @@ class GameClubService:
 
         if customer_name is not None:
             validate_name(customer_name, "Имя пользователя")
+            booking = replace(booking, customer_name=customer_name)
         if hours is not None:
             computer = self.get_computer(booking.computer_id)
             validate_hours(hours, computer)
-            booking.hours = hours
-            booking.total_price = hours * computer.hourly_price
-        if customer_name is not None:
-            booking.customer_name = customer_name
+            booking = replace(booking, hours=hours, total_price=hours * computer.hourly_price)
 
         self._bookings.save(booking)
         return booking
@@ -201,8 +194,7 @@ class GameClubService:
 
         if booking.status == "Активно":
             computer = self.get_computer(booking.computer_id)
-            computer.status = "Доступен"
-            self._computers.save(computer)
+            self._computers.save(replace(computer, status="Доступен"))
 
         self._bookings.delete(booking_id)
 
@@ -213,7 +205,7 @@ class GameClubService:
         if computer.status == "Занят":
             raise ValidationError("Нельзя удалить занятый компьютер")
 
-        if self._bookings.list_filtered(computer_id=computer_id):
+        if self._bookings.exists_for_computer(computer_id):
             raise ValidationError("Сначала удалите связанные бронирования")
 
         self._computers.delete(computer_id)

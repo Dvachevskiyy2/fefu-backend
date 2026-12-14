@@ -1,21 +1,74 @@
 import unittest
+from contextlib import nullcontext
+from dataclasses import FrozenInstanceError
 
 from models import Booking, Computer, ValidationError
-from repository import InMemoryBookingRepository, InMemoryRepository
+from repository import InMemoryBookingRepository, InMemoryComputerRepository
 from service import GameClubService, NotFoundError
 
 
 class GameClubServiceTests(unittest.TestCase):
     def setUp(self):
-        computers = InMemoryRepository(Computer)
-        self.service = GameClubService(computers, InMemoryBookingRepository(Booking, computers))
+        computers = InMemoryComputerRepository(Computer)
+        bookings = InMemoryBookingRepository(Booking, computers)
+        self.service = GameClubService(computers, bookings, nullcontext)
 
     def computer(self, computer_type="Стандарт"):
         return self.service.create_computer("PC-1", computer_type)
 
+    def statuses(self, *computers):
+        return tuple(self.service.get_computer(pc.id).status for pc in computers)
+
+    def test_transaction_is_required(self):
+        computers = InMemoryComputerRepository(Computer)
+        bookings = InMemoryBookingRepository(Booking, computers)
+        with self.assertRaises(TypeError):
+            GameClubService(computers, bookings)
+
+    def test_ids_must_be_positive_integers(self):
+        computer = self.computer()
+        target = self.computer("Игровой")
+        booking = self.service.create_booking(computer.id, "Иван", 1)
+        for item_id in (True, False, 1.0, 1.5, "1", 0, -1, []):
+            for operation in (
+                self.service.get_computer, self.service.get_booking,
+                self.service.update_computer, self.service.update_booking,
+                self.service.delete_computer, self.service.delete_booking,
+                self.service.cancel_booking, self.service.complete_booking,
+            ):
+                with self.subTest(operation=operation.__name__, item_id=item_id):
+                    with self.assertRaises(ValidationError):
+                        operation(item_id)
+            with self.subTest(item_id=item_id):
+                with self.assertRaises(ValidationError):
+                    self.service.filter_bookings(computer_id=item_id)
+                with self.assertRaises(ValidationError):
+                    self.service.move_booking(item_id, target.id)
+                with self.assertRaises(ValidationError):
+                    self.service.move_booking(booking.id, item_id)
+        self.assertEqual(self.service.get_booking(booking.id), booking)
+        self.service.delete_booking(booking.id)
+        with self.assertRaises(ValidationError):
+            self.service.delete_computer(True)
+        self.assertEqual(self.service.get_computer(computer.id), computer)
+
+    def test_returned_objects_cannot_change_stored_state(self):
+        pc = self.computer()
+        booking = self.service.create_booking(pc.id, "Иван", 2)
+        [active] = self.service.filter_bookings("Активно")
+        with self.assertRaises(FrozenInstanceError):
+            self.service.get_computer(pc.id).status = "Доступен"
+        with self.assertRaises(FrozenInstanceError):
+            active.status = "Отменено"
+        with self.assertRaises(ValidationError):
+            self.service.create_booking(pc.id, "Пётр", 1)
+        self.service.cancel_booking(booking.id)
+        self.assertEqual(active.status, "Активно")
+        self.assertEqual(self.service.filter_bookings("Активно"), [])
+
     def test_create_and_update_computer(self):
         computer = self.computer()
-        self.assertEqual(computer.status, "Доступен")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
         self.assertEqual(computer.hourly_price, 100)
         self.assertEqual(computer.max_hours, 6)
 
@@ -24,7 +77,7 @@ class GameClubServiceTests(unittest.TestCase):
         self.assertEqual(updated.type, "Игровой")
         self.assertEqual(updated.hourly_price, 200)
         self.assertEqual(updated.max_hours, 12)
-        self.assertIs(self.service.get_computer(computer.id), updated)
+        self.assertEqual(self.service.get_computer(computer.id), updated)
 
     def test_reject_invalid_computer_and_leave_existing_record_unchanged(self):
         for name, computer_type in (("", "Стандарт"), (None, "Игровой"), ("PC", "Другой")):
@@ -36,7 +89,7 @@ class GameClubServiceTests(unittest.TestCase):
         computer = self.computer()
         with self.assertRaises(ValidationError):
             self.service.update_computer(computer.id, "Новое имя", "Другой")
-        self.assertEqual((computer.name, computer.type), ("PC-1", "Стандарт"))
+        self.assertEqual(self.service.get_computer(computer.id), computer)
 
     def test_database_incompatible_names_are_rejected(self):
         computer = self.computer()
@@ -56,12 +109,12 @@ class GameClubServiceTests(unittest.TestCase):
                 computer = self.computer(computer_type)
                 with self.assertRaises(ValidationError):
                     self.service.create_booking(computer.id, "Иван", limit + 1)
-                self.assertEqual(computer.status, "Доступен")
+                self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
 
                 booking = self.service.create_booking(computer.id, "Иван", limit)
                 self.assertEqual(booking.total_price, limit * price)
                 self.assertEqual(booking.status, "Активно")
-                self.assertEqual(computer.status, "Занят")
+                self.assertEqual(self.service.get_computer(computer.id).status, "Занят")
 
     def test_hours_must_be_positive_integers(self):
         computer = self.computer()
@@ -70,7 +123,7 @@ class GameClubServiceTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     self.service.create_booking(computer.id, "Иван", hours)
         self.assertEqual(self.service.filter_bookings(), [])
-        self.assertEqual(computer.status, "Доступен")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
         self.assertEqual(self.service.create_booking(computer.id, "Иван", 1).total_price, 100)
 
     def test_reject_invalid_customer_or_computer_id(self):
@@ -81,7 +134,7 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.create_booking(True, "Иван", 1)
         with self.assertRaises(NotFoundError):
             self.service.create_booking(999, "Иван", 1)
-        self.assertEqual(computer.status, "Доступен")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
 
     def test_occupied_computer_cannot_be_booked_again_or_change_type(self):
         computer = self.computer()
@@ -90,6 +143,7 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.create_booking(computer.id, "Пётр", 2)
         with self.assertRaises(ValidationError):
             self.service.update_computer(computer.id, "PC-3", "Игровой")
+        computer = self.service.get_computer(computer.id)
         self.assertEqual((computer.name, computer.type, computer.status), ("PC-1", "Стандарт", "Занят"))
         self.assertEqual(self.service.filter_bookings(computer_id=computer.id), [booking])
 
@@ -97,11 +151,12 @@ class GameClubServiceTests(unittest.TestCase):
         computer = self.computer("Игровой")
         booking = self.service.create_booking(computer.id, "Иван", 2)
         self.service.update_booking(booking.id, "Иван Петров", 4)
+        booking = self.service.get_booking(booking.id)
         self.assertEqual((booking.customer_name, booking.hours, booking.total_price), ("Иван Петров", 4, 800))
 
         with self.assertRaises(ValidationError):
             self.service.update_booking(booking.id, "Пётр", 13)
-        self.assertEqual((booking.customer_name, booking.hours, booking.total_price), ("Иван Петров", 4, 800))
+        self.assertEqual(self.service.get_booking(booking.id), booking)
 
     def test_move_updates_computers_and_recalculates_price(self):
         previous = self.computer()
@@ -112,13 +167,15 @@ class GameClubServiceTests(unittest.TestCase):
 
         self.assertEqual(moved.id, booking.id)
         self.assertEqual((moved.computer_id, moved.total_price, moved.transfer_count), (target.id, 800, 1))
-        self.assertEqual(previous.status, "Доступен")
-        self.assertEqual(target.status, "Занят")
+        self.assertEqual(self.service.get_booking(booking.id), moved)
+        self.assertEqual(self.service.get_computer(previous.id).status, "Доступен")
+        self.assertEqual(self.service.get_computer(target.id).status, "Занят")
         [(expanded, computer)] = self.service.filter_bookings("Активно", target.id, include_computer=True)
-        self.assertEqual(computer, target)
+        self.assertEqual(computer, self.service.get_computer(target.id))
         self.assertEqual(expanded.computer_id, target.id)
 
         moved_back = self.service.move_booking(booking.id, previous.id)
+        self.assertEqual(self.service.get_booking(booking.id), moved_back)
         self.assertEqual((moved_back.computer_id, moved_back.total_price, moved_back.transfer_count), (previous.id, 400, 2))
 
     def test_move_rejects_same_missing_or_occupied_computer(self):
@@ -135,9 +192,10 @@ class GameClubServiceTests(unittest.TestCase):
                 with self.assertRaises(exception):
                     self.service.move_booking(booking.id, computer_id)
 
+        booking = self.service.get_booking(booking.id)
         self.assertEqual((booking.computer_id, booking.total_price, booking.transfer_count), (previous.id, 400, 0))
-        self.assertEqual(other.computer_id, target.id)
-        self.assertEqual((previous.status, target.status), ("Занят", "Занят"))
+        self.assertEqual(self.service.get_booking(other.id), other)
+        self.assertEqual(self.statuses(previous, target), ("Занят", "Занят"))
 
     def test_move_requires_active_booking_and_hours_within_target_limit(self):
         previous = self.computer("Игровой")
@@ -145,13 +203,14 @@ class GameClubServiceTests(unittest.TestCase):
         booking = self.service.create_booking(previous.id, "Иван", 7)
         with self.assertRaises(ValidationError):
             self.service.move_booking(booking.id, target.id)
+        booking = self.service.get_booking(booking.id)
         self.assertEqual((booking.computer_id, booking.total_price, booking.transfer_count), (previous.id, 1400, 0))
-        self.assertEqual((previous.status, target.status), ("Занят", "Доступен"))
+        self.assertEqual(self.statuses(previous, target), ("Занят", "Доступен"))
 
         self.service.complete_booking(booking.id)
         with self.assertRaises(ValidationError):
             self.service.move_booking(booking.id, target.id)
-        self.assertEqual((previous.status, target.status), ("Доступен", "Доступен"))
+        self.assertEqual(self.statuses(previous, target), ("Доступен", "Доступен"))
 
     def test_complete_and_cancel_release_computer_and_close_booking(self):
         computer = self.computer()
@@ -162,7 +221,8 @@ class GameClubServiceTests(unittest.TestCase):
             with self.subTest(status=expected):
                 booking = self.service.create_booking(computer.id, "Иван", 1)
                 self.assertEqual(action(booking.id).status, expected)
-                self.assertEqual(computer.status, "Доступен")
+                self.assertEqual(self.service.get_booking(booking.id).status, expected)
+                self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
                 for invalid_action in (
                     self.service.complete_booking,
                     self.service.cancel_booking,
@@ -178,7 +238,7 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.delete_computer(computer.id)
 
         self.service.delete_booking(booking.id)
-        self.assertEqual(computer.status, "Доступен")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
         with self.assertRaises(NotFoundError):
             self.service.get_booking(booking.id)
 
@@ -195,7 +255,7 @@ class GameClubServiceTests(unittest.TestCase):
 
         second = self.service.create_booking(computer.id, "Пётр", 1)
         self.service.delete_booking(first.id)
-        self.assertEqual(computer.status, "Занят")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Занят")
         self.assertEqual(self.service.get_booking(second.id).status, "Активно")
 
     def test_filters_can_be_combined(self):
@@ -203,7 +263,7 @@ class GameClubServiceTests(unittest.TestCase):
         gaming = self.computer("Игровой")
         active = self.service.create_booking(standard.id, "Иван", 1)
         cancelled = self.service.create_booking(gaming.id, "Пётр", 1)
-        self.service.cancel_booking(cancelled.id)
+        cancelled = self.service.cancel_booking(cancelled.id)
 
         self.assertEqual(self.service.filter_computers("Игровой", "Доступен"), [gaming])
         self.assertEqual(self.service.filter_computers("Стандарт", "Доступен"), [])

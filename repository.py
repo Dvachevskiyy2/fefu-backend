@@ -23,6 +23,16 @@ class InMemoryRepository:
         del self._items[item_id]
 
 
+class InMemoryComputerRepository(InMemoryRepository):
+    def list_filtered(self, computer_type=None, status=None):
+        return [
+            computer
+            for computer in self.list()
+            if (computer_type is None or computer.type == computer_type)
+            and (status is None or computer.status == status)
+        ]
+
+
 class InMemoryBookingRepository(InMemoryRepository):
     def __init__(self, model, computers):
         super().__init__(model)
@@ -41,3 +51,6 @@ class InMemoryBookingRepository(InMemoryRepository):
             (booking, self._computers.get(booking.computer_id))
             for booking in self.list_filtered(status, computer_id)
         ]
+
+    def exists_for_computer(self, computer_id):
+        return any(booking.computer_id == computer_id for booking in self.list())

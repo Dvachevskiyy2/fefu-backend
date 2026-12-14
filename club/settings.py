@@ -18,7 +18,10 @@ DATABASES = {
         "PASSWORD": os.getenv("POSTGRES_PASSWORD", "club-dev"),
         "HOST": os.getenv("POSTGRES_HOST", "127.0.0.1"),
         "PORT": os.getenv("POSTGRES_PORT", "5432"),
-        "OPTIONS": {"connect_timeout": 5},
+        "OPTIONS": {
+            "connect_timeout": 5,
+            "options": "-c lock_timeout=2s -c statement_timeout=4s",
+        },
     }
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

@@ -3,6 +3,14 @@ set -euo pipefail
 
 BASE_URL=${BASE_URL:-http://localhost:8000}
 
+if command -v python >/dev/null; then
+  py=(python)
+elif command -v python3 >/dev/null; then
+  py=(python3)
+else
+  py=(uv run --locked python)
+fi
+
 # После каждого запроса проверяем HTTP-код и показываем ответ.
 check() {
   local expected=$1 method=$2 path=$3 output status
@@ -23,13 +31,41 @@ check() {
 json=(-H 'Content-Type: application/json')
 
 created_id() {
-  printf '%s' "$response" | python -c 'import json, sys; print(json.load(sys.stdin)["id"])'
+  "${py[@]}" -c '
+import json, sys
+
+item_id = json.load(sys.stdin)["id"]
+if type(item_id) is not int or item_id <= 0:
+    sys.exit("Некорректный ID в ответе")
+sys.stdout.write(str(item_id))
+' <<< "$response"
 }
 
+# Сверяем поля ответа с ожидаемыми значениями. Для списка проверяем единственную запись.
+check_booking() {
+  "${py[@]}" -c '
+import json, sys
+
+booking = json.load(sys.stdin)
+booking_id, computer_id, price, transfers = map(int, sys.argv[1:])
+if isinstance(booking, list):
+    if len(booking) != 1 or booking[0]["computer"]["id"] != computer_id:
+        sys.exit("Неверная связь с компьютером")
+    booking = booking[0]
+expected = dict(id=booking_id, computer_id=computer_id, total_price=price, transfer_count=transfers)
+for field, value in expected.items():
+    if booking[field] != value:
+        sys.exit(f"Неверное поле {field}, ожидалось {value}, получено {booking[field]}")
+' "$@" <<< "$response"
+}
 
 # Компьютеры: создание, чтение, фильтры, изменение и ошибки.
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
 standard=$(created_id)
+check 400 DELETE "/computers/0_$standard"
+check 400 GET '/bookings?computer_id=1_0'
+check 415 POST /computers -H 'Content-Type: text/plain' --data '{"name":"Wrong","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 415 PATCH "/computers/$standard" -H 'Content-Type: text/plain' --data '{"name":"Wrong"}'
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-2","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
 gaming=$(created_id)
 
@@ -65,14 +101,19 @@ check 400 GET '/computers?status=unknown'
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":7}'
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":3}'
 first=$(created_id)
+check_booking "$first" "$standard" 300 0
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Petr","hours":7}'
 second=$(created_id)
+check_booking "$second" "$gaming" 1400 0
 check 200 GET /bookings
 check 200 GET "/bookings/$first"
 check 200 GET '/bookings?status=%D0%90%D0%BA%D1%82%D0%B8%D0%B2%D0%BD%D0%BE'
 check 200 GET "/bookings?computer_id=$standard"
 check 200 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Ivan Petrov","hours":5}'
+check_booking "$first" "$standard" 500 0
 check 400 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Other","hours":7}'
+check 200 GET "/bookings/$first"
+check_booking "$first" "$standard" 500 0
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Other","hours":1}'
 check 400 PATCH "/computers/$standard" "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
 check 400 DELETE "/computers/$standard"
@@ -86,18 +127,25 @@ check 404 POST "/bookings/$missing_booking/cancel"
 
 # Перенос, повторный перенос, ошибки и связанные данные.
 check 405 GET "/bookings/$first/move"
+check 415 POST "/bookings/$first/move" -H 'Content-Type: text/plain' --data '{"computer_id":'"$spare"'}'
+check 400 POST "/bookings/0_$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 400 POST "/bookings/$first/move" "${json[@]}" --data '{}'
 check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
 check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$gaming"'}'
 check 404 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$missing_pc"'}'
 check 404 POST "/bookings/$missing_booking/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
+check_booking "$first" "$spare" 1000 1
 check 200 GET "/bookings?include=computer&computer_id=$spare"
+check_booking "$first" "$spare" 1000 1
 check 400 GET '/bookings?include=invalid'
 check 400 POST "/bookings/$second/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
+check_booking "$first" "$standard" 500 2
 
 # Завершение, отмена, повторное бронирование и удаление.
+check 400 POST "/bookings/$first/complete" "${json[@]}" --data '{'
+check 415 POST "/bookings/$second/cancel" -H 'Content-Type: text/plain' --data 'text'
 check 200 POST "/bookings/$first/complete"
 check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 400 POST "/bookings/$first/complete"

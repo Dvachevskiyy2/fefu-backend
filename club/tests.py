@@ -10,6 +10,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase
 
+from models import ValidationError
 from service import GameClubService
 
 from .models import BookingRecord, ComputerRecord
@@ -115,6 +116,34 @@ class BookingDatabaseTests(TransactionTestCase):
         self.assertEqual(saved.total_price, 600)
         self.assertEqual(saved.transfer_count, 1)
         self.assertEqual(ComputerRecord.objects.get(pk=self.source.id).status, "Доступен")
+
+    def test_computer_filters_run_in_database(self):
+        ComputerRecord.objects.create(name="PC-3", type="Стандарт")
+        with self.assertNumQueries(1) as queries:
+            response = self.client.get("/computers", {"type": "Стандарт", "status": "Занят"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([pc["id"] for pc in response.json()], [self.source.id])
+        self.assertIn(" WHERE ", queries.captured_queries[0]["sql"])
+
+    def test_bad_ids_never_reach_the_database(self):
+        with self.assertNumQueries(0):
+            for item_id in (True, 1.5, "1"):
+                with self.assertRaises(ValidationError):
+                    self.service.get_booking(item_id)
+                with self.assertRaises(ValidationError):
+                    self.service.get_computer(item_id)
+
+    def test_rejected_patch_preserves_all_booking_fields(self):
+        path = f"/bookings/{self.booking.id}"
+        response = self.client.patch(path, {"hours": 6}, content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        saved = response.json()
+        self.assertEqual(saved["total_price"], 600)
+        response = self.client.patch(
+            path, {"customer_name": "Пётр", "hours": 7}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get(path).json(), saved)
 
     def test_move_rolls_back_after_last_write(self):
         class FailingRepository(BookingRepository):

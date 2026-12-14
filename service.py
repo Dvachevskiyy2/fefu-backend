@@ -154,10 +154,7 @@ class GameClubService:
             raise ValidationError("Неизвестный статус бронирования")
 
         if include_computer:
-            return [
-                {**vars(booking), "computer": computer}
-                for booking, computer in self._bookings.list_with_computers(status, computer_id)
-            ]
+            return self._bookings.list_with_computers(status, computer_id)
         return self._bookings.list_filtered(status, computer_id)
 
     @atomic_operation

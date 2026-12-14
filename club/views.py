@@ -6,7 +6,7 @@ from django.conf import settings
 from django.db import IntegrityError
 from django.http import JsonResponse, UnreadablePostError
 
-from models import ValidationError
+from models import Booking, Computer, ValidationError
 from service import NotFoundError
 
 
@@ -42,6 +42,8 @@ def method_not_allowed(*methods):
 
 
 def parse_id(value):
+    if not re.fullmatch(r"[0-9]+", value):
+        raise RequestError(400, "ID должен содержать только цифры")
     try:
         item_id = int(value)
     except ValueError:
@@ -56,13 +58,13 @@ def reject_json_constant(value):
     raise ValueError(f"Недопустимое значение JSON: {value}")
 
 
-def read_json(request):
+def get_body_size(request):
     if request.headers.get("Transfer-Encoding") is not None:
         raise RequestError(400, "Transfer-Encoding не поддерживается")
 
     length = request.META.get("CONTENT_LENGTH")
     if not length:
-        raise RequestError(411, "Требуется Content-Length")
+        return None
     if not re.fullmatch(r"[0-9]+", length):
         raise RequestError(400, "Некорректный Content-Length")
 
@@ -70,8 +72,20 @@ def read_json(request):
     max_size = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
     if len(size) > len(str(max_size)) or int(size) > max_size:
         raise RequestError(413, "Тело запроса слишком большое")
+    return int(size)
 
-    body_size = int(size)
+
+def require_json_type(request):
+    if (request.content_type or "").lower() != "application/json":
+        raise RequestError(415, "Ожидается Content-Type: application/json")
+
+
+def read_json(request):
+    body_size = get_body_size(request)
+    if body_size is None:
+        raise RequestError(411, "Требуется Content-Length")
+    require_json_type(request)
+
     try:
         body = request.read(body_size)
     except UnreadablePostError as error:
@@ -113,6 +127,29 @@ def read_filters(request, allowed):
     return params
 
 
+def serialize_resource(resource):
+    if isinstance(resource, Computer):
+        return {
+            "id": resource.id,
+            "name": resource.name,
+            "type": resource.type,
+            "status": resource.status,
+            "hourly_price": resource.hourly_price,
+            "max_hours": resource.max_hours,
+        }
+    if isinstance(resource, Booking):
+        return {
+            "id": resource.id,
+            "computer_id": resource.computer_id,
+            "customer_name": resource.customer_name,
+            "hours": resource.hours,
+            "total_price": resource.total_price,
+            "transfer_count": resource.transfer_count,
+            "status": resource.status,
+        }
+    raise TypeError("Неизвестный тип ресурса")
+
+
 class GameClubViews:
     def __init__(self, service):
         self.service = service
@@ -121,7 +158,9 @@ class GameClubViews:
         data = operation(*args)
         if message is not None:
             data = {"message": message}
-        return JsonResponse(data, safe=False, status=status, json_dumps_params={"default": vars})
+        return JsonResponse(
+            data, safe=False, status=status, json_dumps_params={"default": serialize_resource}
+        )
 
     @endpoint
     def computers(self, request):
@@ -155,9 +194,14 @@ class GameClubViews:
             include = params.get("include")
             if include not in (None, "computer"):
                 raise RequestError(400, "Допустимое значение include: computer")
-            return self.respond(
-                self.service.filter_bookings, params.get("status"), computer_id, include == "computer"
-            )
+            status = params.get("status")
+            if include == "computer":
+                pairs = self.service.filter_bookings(status, computer_id, include_computer=True)
+                return JsonResponse([
+                    {**serialize_resource(booking), "computer": serialize_resource(computer)}
+                    for booking, computer in pairs
+                ], safe=False)
+            return self.respond(self.service.filter_bookings, status, computer_id)
         if request.method == "POST":
             data = read_fields(request, {"computer_id", "customer_name", "hours"})
             return self.respond(
@@ -196,6 +240,9 @@ class GameClubViews:
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
+        if get_body_size(request):
+            require_json_type(request)
+            raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
         operation = self.service.complete_booking if action == "complete" else self.service.cancel_booking
         return self.respond(operation, booking_id)
 

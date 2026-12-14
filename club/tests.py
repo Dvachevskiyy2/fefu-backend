@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 
@@ -7,12 +8,91 @@ if not os.environ.get("DJANGO_SETTINGS_MODULE"):
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
-from django.test import TransactionTestCase
+from django.test import TestCase, TransactionTestCase
 
 from service import GameClubService
 
 from .models import BookingRecord, ComputerRecord
 from .storage import BookingRepository, ComputerRepository
+
+
+class ApiTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.free = ComputerRecord.objects.create(id=10, name="PC-10", type="Игровой")
+        cls.busy = ComputerRecord.objects.create(id=11, name="PC-11", type="Стандарт", status="Занят")
+        cls.booking = BookingRecord.objects.create(
+            id=10, computer=cls.busy, customer_name="Иван", hours=2, total_price=200
+        )
+
+    def state(self):
+        return (
+            list(ComputerRecord.objects.order_by("pk").values()),
+            list(BookingRecord.objects.order_by("pk").values()),
+        )
+
+    def test_bad_ids_never_match_record_ten(self):
+        before = self.state()
+        for item_id in ("1_0", "+10", "%2010", "10.0", "0", "-1", "１０"):
+            with self.subTest(item_id=item_id):
+                path = f"/bookings/{item_id}"
+                self.assertEqual(self.client.delete(f"/computers/{item_id}").status_code, 400)
+                self.assertEqual(self.client.delete(path).status_code, 400)
+                self.assertEqual(self.client.post(path + "/cancel", data=b"", content_type="").status_code, 400)
+                response = self.client.post(path + "/move", {"computer_id": 10}, content_type="application/json")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.client.get(f"/bookings?computer_id={item_id}").status_code, 400)
+                self.assertEqual(self.state(), before)
+
+    def test_json_content_type_required_on_all_writes_with_fields(self):
+        before = self.state()
+        for method, path, data in (
+            ("POST", "/computers", {"name": "PC", "type": "Стандарт"}),
+            ("PATCH", "/computers/10", {"name": "changed"}),
+            ("POST", "/bookings", {"computer_id": 10, "customer_name": "Пётр", "hours": 1}),
+            ("PATCH", "/bookings/10", {"hours": 3}),
+            ("POST", "/bookings/10/move", {"computer_id": 10}),
+        ):
+            body = json.dumps(data).encode()
+            for content_type in ("text/plain", "application/jsonp", ""):
+                with self.subTest(path=path, content_type=content_type):
+                    response = self.client.generic(method, path, body, content_type=content_type)
+                    self.assertEqual(response.status_code, 415)
+                    self.assertEqual(self.state(), before)
+
+        response = self.client.patch(
+            "/computers/10", b'{"name":"new"}', content_type="application/json; charset=utf-8"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["name"], "new")
+
+    def test_cancel_and_complete_only_accept_empty_body(self):
+        before = self.state()
+        for action in ("cancel", "complete"):
+            for body, media, code in (
+                (b"{", "application/json", 400),
+                (b"{}", "application/json", 400),
+                (b"text", "text/plain", 415),
+            ):
+                with self.subTest(action=action, body=body):
+                    response = self.client.post(f"/bookings/10/{action}", body, content_type=media)
+                    self.assertEqual(response.status_code, code)
+                    self.assertEqual(self.state(), before)
+
+    def test_exact_public_fields_including_related_computer(self):
+        pc = {
+            "id": 11, "name": "PC-11", "type": "Стандарт", "status": "Занят",
+            "hourly_price": 100, "max_hours": 6,
+        }
+        booking = {
+            "id": 10, "computer_id": 11, "customer_name": "Иван", "hours": 2,
+            "total_price": 200, "transfer_count": 0, "status": "Активно",
+        }
+        self.assertEqual(self.client.get("/computers/11").json(), pc)
+        self.assertEqual(self.client.get("/computers", {"status": "Занят"}).json(), [pc])
+        self.assertEqual(self.client.get("/bookings/10").json(), booking)
+        self.assertEqual(self.client.get("/bookings").json(), [booking])
+        self.assertEqual(self.client.get("/bookings?include=computer").json(), [{**booking, "computer": pc}])
 
 
 class BookingDatabaseTests(TransactionTestCase):

@@ -114,9 +114,9 @@ class GameClubServiceTests(unittest.TestCase):
         self.assertEqual((moved.computer_id, moved.total_price, moved.transfer_count), (target.id, 800, 1))
         self.assertEqual(previous.status, "Доступен")
         self.assertEqual(target.status, "Занят")
-        [expanded] = self.service.filter_bookings("Активно", target.id, include_computer=True)
-        self.assertIs(expanded["computer"], target)
-        self.assertEqual(expanded["computer_id"], target.id)
+        [(expanded, computer)] = self.service.filter_bookings("Активно", target.id, include_computer=True)
+        self.assertEqual(computer, target)
+        self.assertEqual(expanded.computer_id, target.id)
 
         moved_back = self.service.move_booking(booking.id, previous.id)
         self.assertEqual((moved_back.computer_id, moved_back.total_price, moved_back.transfer_count), (previous.id, 400, 2))

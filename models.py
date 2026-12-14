@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+
+
 COMPUTER_TYPES = {
     "Стандарт": {"hourly_price": 100, "max_hours": 6},
     "Игровой": {"hourly_price": 200, "max_hours": 12}
@@ -8,28 +11,31 @@ class ValidationError(ValueError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
 class Computer:
-    def __init__(self, computer_id, name, computer_type):
-        self.id = computer_id
-        self.name = name
-        self.status = "Доступен"
-        self.set_type(computer_type)
+    id: int
+    name: str
+    type: str
+    status: str = "Доступен"
 
-    def set_type(self, computer_type):
-        if not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES:
+    def __post_init__(self):
+        if not isinstance(self.type, str) or self.type not in COMPUTER_TYPES:
             raise ValidationError("Неизвестный тип компьютера")
 
-        rules = COMPUTER_TYPES[computer_type]
-        self.type = computer_type
-        self.hourly_price = rules["hourly_price"]
-        self.max_hours = rules["max_hours"]
+    @property
+    def hourly_price(self):
+        return COMPUTER_TYPES[self.type]["hourly_price"]
+
+    @property
+    def max_hours(self):
+        return COMPUTER_TYPES[self.type]["max_hours"]
 
 
+@dataclass(frozen=True, slots=True)
 class Booking:
-    def __init__(self, booking_id, computer_id, customer_name, hours, total_price=0):
-        self.id = booking_id
-        self.computer_id = computer_id
-        self.customer_name = customer_name
-        self.hours = hours
-        self.total_price = total_price
-        self.status = "Активно"
+    id: int
+    computer_id: int
+    customer_name: str
+    hours: int
+    total_price: int
+    status: str = "Активно"

@@ -55,13 +55,13 @@ def reject_json_constant(value):
     raise ValueError(f"Недопустимое значение JSON: {value}")
 
 
-def read_json(request):
+def get_body_size(request):
     if request.headers.get("Transfer-Encoding") is not None:
         raise RequestError(400, "Transfer-Encoding не поддерживается")
 
     length = request.META.get("CONTENT_LENGTH")
     if not length:
-        raise RequestError(411, "Требуется Content-Length")
+        return None
     if not re.fullmatch(r"[0-9]+", length):
         raise RequestError(400, "Некорректный Content-Length")
 
@@ -69,11 +69,20 @@ def read_json(request):
     max_size = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
     if len(size) > len(str(max_size)) or int(size) > max_size:
         raise RequestError(413, "Тело запроса слишком большое")
+    return int(size)
 
+
+def require_json_type(request):
     if (request.content_type or "").lower() != "application/json":
         raise RequestError(415, "Ожидается Content-Type: application/json")
 
-    body_size = int(size)
+
+def read_json(request):
+    body_size = get_body_size(request)
+    if body_size is None:
+        raise RequestError(411, "Требуется Content-Length")
+    require_json_type(request)
+
     try:
         body = request.read(body_size)
     except UnreadablePostError as error:
@@ -209,6 +218,9 @@ class GameClubViews:
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
+        if get_body_size(request):
+            require_json_type(request)
+            raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
         operation = self.service.complete_booking if action == "complete" else self.service.cancel_booking
         return self.respond(operation, booking_id)
 

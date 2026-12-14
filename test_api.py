@@ -3,9 +3,11 @@ import os
 import socket
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPResponse
 from socketserver import ThreadingMixIn
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 from models import Booking, Computer
@@ -42,7 +44,7 @@ class GameClubApiTests(unittest.TestCase):
 
     def request(self, method, path, data=None, content_type="application/json", timeout=5):
         connection = HTTPConnection(*self.server.server_address, timeout=timeout)
-        body = json.dumps(data) if data is not None else None
+        body = data if data is None or isinstance(data, bytes) else json.dumps(data)
         headers = {"Content-Type": content_type} if body and content_type else {}
         try:
             connection.request(method, path, body=body, headers=headers)
@@ -87,11 +89,39 @@ class GameClubApiTests(unittest.TestCase):
         self.assertEqual(self.request("PATCH", path, {"name": "Other"}, "text/plain")[0], 415)
         self.assertEqual(self.request("GET", path), (200, pc))
 
+    def test_booking_price_and_state_after_valid_and_invalid_patch(self):
+        status, pc = self.request("POST", "/computers", {"name": "PC", "type": "Стандарт"})
+        self.assertEqual(status, 201)
+        computer_path = f"/computers/{pc['id']}"
+        data = {"computer_id": pc["id"], "customer_name": "Иван", "hours": 3}
+        status, booking = self.request("POST", "/bookings", data)
+        self.assertEqual(status, 201)
+        self.assertEqual(booking["total_price"], 300)
+
+        path = f"/bookings/{booking['id']}"
+        status, updated = self.request("PATCH", path, {"hours": 6})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["total_price"], 600)
+        invalid = {"customer_name": "Пётр", "hours": 7}
+        self.assertEqual(self.request("PATCH", path, invalid)[0], 400)
+        self.assertEqual(self.request("GET", path), (200, updated))
+        self.assertEqual(self.request("GET", computer_path)[1]["status"], "Занят")
+
+        self.assertEqual(self.request("POST", path + "/complete")[0], 200)
+        self.assertEqual(self.request("GET", computer_path), (200, pc))
+
     def test_only_public_fields_are_serialized(self):
-        pc = self.service.create_computer("PC", "Стандарт")
-        booking = self.service.create_booking(pc.id, "Иван", 2)
-        pc.internal_note = "private"
-        booking.internal_note = "private"
+        @dataclass(frozen=True)
+        class InternalComputer(Computer):
+            internal_note: str = "private"
+
+        @dataclass(frozen=True)
+        class InternalBooking(Booking):
+            internal_note: str = "private"
+
+        service = GameClubService(InMemoryRepository(InternalComputer), InMemoryRepository(InternalBooking))
+        pc = service.create_computer("PC", "Стандарт")
+        booking = service.create_booking(pc.id, "Иван", 2)
         expected_pc = {
             "id": pc.id, "name": "PC", "type": "Стандарт", "status": "Занят",
             "hourly_price": 100, "max_hours": 6,
@@ -100,9 +130,57 @@ class GameClubApiTests(unittest.TestCase):
             "id": booking.id, "computer_id": pc.id, "customer_name": "Иван",
             "hours": 2, "total_price": 200, "status": "Активно",
         }
-        for path, expected in (("/computers", expected_pc), ("/bookings", expected_booking)):
-            self.assertEqual(self.request("GET", path), (200, [expected]))
-            self.assertEqual(self.request("GET", f"{path}/{expected['id']}"), (200, expected))
+        with patch("club.urls.api.service", service):
+            for path, expected in (("/computers", expected_pc), ("/bookings", expected_booking)):
+                self.assertEqual(self.request("GET", path), (200, [expected]))
+                self.assertEqual(self.request("GET", f"{path}/{expected['id']}"), (200, expected))
+
+    def test_booking_actions_reject_bodies_without_changing_state(self):
+        pc = self.service.create_computer("PC", "Стандарт")
+        for action in ("cancel", "complete"):
+            booking = self.service.create_booking(pc.id, "Иван", 2)
+            path = f"/bookings/{booking.id}/{action}"
+            for data, media_type, expected in (
+                (b"{", "application/json", 400),
+                ({}, "application/json", 400),
+                (b"text", "text/plain", 415),
+                (b"text", None, 415),
+            ):
+                with self.subTest(action=action, data=data, media_type=media_type):
+                    status, result = self.request("POST", path, data, media_type)
+                    self.assertEqual(status, expected)
+                    self.assertIn("error", result)
+                    self.assertEqual(self.service.get_booking(booking.id), booking)
+                    self.assertEqual(self.service.get_computer(pc.id).status, "Занят")
+            self.assertEqual(self.request("POST", path)[0], 200)
+            self.assertEqual(self.service.get_computer(pc.id).status, "Доступен")
+
+    def test_cancellation_between_filter_and_serialization(self):
+        from club.views import serialize_resource
+
+        pc = self.service.create_computer("PC", "Стандарт")
+        booking = self.service.create_booking(pc.id, "Иван", 2)
+        path = "/bookings?" + urlencode({"status": "Активно"})
+        started, resume = Event(), Event()
+
+        def delayed_serialization(resource):
+            started.set()
+            if not resume.wait(3):
+                raise TimeoutError("Не дождались отмены бронирования")
+            return serialize_resource(resource)
+
+        with patch("club.views.serialize_resource", delayed_serialization), ThreadPoolExecutor(1) as pool:
+            response = pool.submit(self.request, "GET", path)
+            try:
+                self.assertTrue(started.wait(3))
+                self.service.cancel_booking(booking.id)
+            finally:
+                resume.set()
+            status, records = response.result(timeout=5)
+
+        self.assertEqual(status, 200)
+        self.assertEqual([(b["id"], b["status"]) for b in records], [(booking.id, "Активно")])
+        self.assertEqual(self.request("GET", path), (200, []))
 
     def test_incomplete_json_times_out_without_blocking_other_requests(self):
         from django.conf import settings

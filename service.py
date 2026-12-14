@@ -1,12 +1,16 @@
-from models import Booking, COMPUTER_TYPES, Computer
+from functools import wraps
+from threading import RLock
+
+from models import COMPUTER_TYPES, ValidationError
 
 
 class NotFoundError(ValueError):
     pass
 
 
-class ValidationError(ValueError):
-    pass
+def validate_id(item_id):
+    if type(item_id) is not int or item_id <= 0:
+        raise ValidationError("ID должен быть положительным целым числом")
 
 
 def validate_hours(hours, computer):
@@ -16,24 +20,30 @@ def validate_hours(hours, computer):
         raise ValidationError(f"Для типа «{computer.type}» максимум {computer.max_hours} ч.")
 
 
-class GameClubService:
-    def __init__(self):
-        self.computers = {} # Словарь компьютеров
-        self.bookings = {} # Словарь бронирования
-        self.next_computer_id = 1
-        self.next_booking_id = 1
+def synchronized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
 
+    return wrapped
+
+
+class GameClubService:
+    def __init__(self, computers, bookings):
+        self._computers = computers
+        self._bookings = bookings
+        # Изменяющие операции вызывают get_computer и get_booking под той же блокировкой.
+        self._lock = RLock()
+
+    @synchronized
     def create_computer(self, name, computer_type):
         if not isinstance(name, str) or not name.strip():
             raise ValidationError("Имя компьютера должно быть непустой строкой")
-        computer = Computer(self.next_computer_id, name, computer_type)
-        self.computers[computer.id] = computer
-        self.next_computer_id += 1
-        return computer
+        return self._computers.create(name, computer_type)
 
+    @synchronized
     def create_booking(self, computer_id, customer_name, hours):
-        if type(computer_id) is not int or computer_id <= 0:
-            raise ValidationError("ID компьютера должен быть положительным целым числом")
         computer = self.get_computer(computer_id)
 
         if computer.status != "Доступен":
@@ -45,59 +55,45 @@ class GameClubService:
         validate_hours(hours, computer)
 
         total_price = hours * computer.hourly_price
-        booking = Booking(self.next_booking_id, computer_id, customer_name, hours, total_price)
-        self.bookings[booking.id] = booking
-        self.next_booking_id += 1
-        computer.status = "Занят"
+        booking = self._bookings.create(computer_id, customer_name, hours, total_price)
+        self._computers.update(computer_id, status="Занят")
         return booking
 
     def complete_booking(self, booking_id):
-        if booking_id not in self.bookings:
-            raise NotFoundError("Бронирование не найдено")
+        return self._finish_booking(booking_id, "Завершено")
 
-        booking = self.bookings[booking_id]
+    def cancel_booking(self, booking_id):
+        return self._finish_booking(booking_id, "Отменено")
 
+    @synchronized
+    def _finish_booking(self, booking_id, status):
+        booking = self.get_booking(booking_id)
         if booking.status != "Активно":
             raise ValidationError("Бронирование уже не активно")
 
-        computer = self.computers[booking.computer_id]
+        self._computers.update(booking.computer_id, status="Доступен")
+        return self._bookings.update(booking_id, status=status)
 
-        booking.status = "Завершено"
-        computer.status = "Доступен"
-        return booking
-
-    def cancel_booking(self, booking_id):
-        if booking_id not in self.bookings:
-            raise NotFoundError("Бронирование не найдено")
-
-        booking = self.bookings[booking_id]
-
-        if booking.status != "Активно":
-            raise ValidationError("Бронирование неактивно, отменить нельзя")
-
-        computer = self.computers[booking.computer_id]
-        booking.status = "Отменено"
-        computer.status = "Доступен"
-        return booking
-
-    def get_computer(self, computer_id): # получаем компьютер по отдельности
-        if computer_id not in self.computers:
+    @synchronized
+    def get_computer(self, computer_id):
+        validate_id(computer_id)
+        computer = self._computers.get(computer_id)
+        if computer is None:
             raise NotFoundError("Компьютер не найден")
+        return computer
 
-        return self.computers[computer_id]
-
-    def get_computers(self): # получаем все компьютеры
-        return list(self.computers.values())
-
+    @synchronized
     def filter_computers(self, computer_type=None, status=None):
-        if computer_type is not None and computer_type not in COMPUTER_TYPES:
+        if computer_type is not None and (
+            not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES
+        ):
             raise ValidationError("Неизвестный тип компьютера")
         if status is not None and status not in ("Доступен", "Занят"):
             raise ValidationError("Неизвестный статус компьютера")
 
         result = []
 
-        for computer in self.computers.values():
+        for computer in self._computers.list():
             if computer_type is not None and computer.type != computer_type:
                 continue
             if status is not None and computer.status != status:
@@ -106,20 +102,23 @@ class GameClubService:
             result.append(computer)
         return result
 
+    @synchronized
     def get_booking(self, booking_id):
-        if booking_id not in self.bookings:
+        validate_id(booking_id)
+        booking = self._bookings.get(booking_id)
+        if booking is None:
             raise NotFoundError("Бронирование не найдено")
-        return self.bookings[booking_id]
+        return booking
 
-    def get_bookings(self):
-        return list(self.bookings.values())
-
+    @synchronized
     def filter_bookings(self, status=None, computer_id=None):
+        if computer_id is not None:
+            validate_id(computer_id)
         if status is not None and status not in ("Активно", "Завершено", "Отменено"):
             raise ValidationError("Неизвестный статус бронирования")
 
         result = []
-        for booking in self.bookings.values():
+        for booking in self._bookings.list():
             if status is not None and booking.status != status:
                 continue
 
@@ -128,30 +127,25 @@ class GameClubService:
             result.append(booking)
         return result
 
+    @synchronized
     def update_computer(self, computer_id, name=None, computer_type=None):
-        if computer_id not in self.computers:
-            raise NotFoundError("Компьютер не найден")
-
-        computer = self.computers[computer_id]
+        computer = self.get_computer(computer_id)
 
         if name is not None and (not isinstance(name, str) or not name.strip()):
             raise ValidationError("Имя компьютера должно быть непустой строкой")
 
-        if computer_type is not None:
-            if computer.status == "Занят":
-                raise ValidationError("Нельзя менять тип занятого компьютера")
-            computer.set_type(computer_type)
+        if computer_type is not None and computer.status == "Занят":
+            raise ValidationError("Нельзя менять тип занятого компьютера")
 
-        if name is not None:
-            computer.name = name
+        return self._computers.update(
+            computer_id,
+            name=computer.name if name is None else name,
+            type=computer.type if computer_type is None else computer_type,
+        )
 
-        return computer
-
+    @synchronized
     def update_booking(self, booking_id, customer_name=None, hours=None):
-        if booking_id not in self.bookings:
-            raise NotFoundError("Бронирование не найдено")
-
-        booking = self.bookings[booking_id]
+        booking = self.get_booking(booking_id)
 
         if booking.status != "Активно":
             raise ValidationError("Можно менять только активное бронирование")
@@ -160,39 +154,37 @@ class GameClubService:
             not isinstance(customer_name, str) or not customer_name.strip()
         ):
             raise ValidationError("Имя пользователя должно быть непустой строкой")
+        total_price = booking.total_price
         if hours is not None:
-            computer = self.computers[booking.computer_id]
+            computer = self.get_computer(booking.computer_id)
             validate_hours(hours, computer)
-            booking.hours = hours
-            booking.total_price = hours * computer.hourly_price
-        if customer_name is not None:
-            booking.customer_name = customer_name
+            total_price = hours * computer.hourly_price
 
-        return booking
+        return self._bookings.update(
+            booking_id,
+            customer_name=booking.customer_name if customer_name is None else customer_name,
+            hours=booking.hours if hours is None else hours,
+            total_price=total_price,
+        )
 
+    @synchronized
     def delete_booking(self, booking_id):
-        if booking_id not in self.bookings:
-            raise NotFoundError("Бронирование не найдено")
-
-        booking = self.bookings[booking_id]
+        booking = self.get_booking(booking_id)
 
         if booking.status == "Активно":
-            computer = self.computers[booking.computer_id]
-            computer.status = "Доступен"
+            self._computers.update(booking.computer_id, status="Доступен")
 
-        del self.bookings[booking_id]
+        self._bookings.delete(booking_id)
 
+    @synchronized
     def delete_computer(self, computer_id):
-        if computer_id not in self.computers:
-            raise NotFoundError("Компьютер не найден")
-
-        computer = self.computers[computer_id]
+        computer = self.get_computer(computer_id)
 
         if computer.status == "Занят":
             raise ValidationError("Нельзя удалить занятый компьютер")
 
-        for booking in self.bookings.values():
+        for booking in self._bookings.list():
             if booking.computer_id == computer_id:
                 raise ValidationError("Сначала удалите связанные бронирования")
 
-        del self.computers[computer_id]
+        self._computers.delete(computer_id)

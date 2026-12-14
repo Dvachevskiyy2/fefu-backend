@@ -1,158 +1,215 @@
 import json
+import os
 import socket
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPResponse
-from http.server import ThreadingHTTPServer
-from threading import Thread
+from socketserver import ThreadingMixIn
+from threading import Barrier, Event, Thread
+from urllib.parse import urlencode
 from unittest.mock import patch
 
-from main import GameClubHandler
+from models import Booking, Computer
+from repository import InMemoryRepository
 from service import GameClubService
 
 
 class GameClubApiTests(unittest.TestCase):
-    def setUp(self):
-        service_patch = patch("main.service", GameClubService())
-        service_patch.start()
-        self.addCleanup(service_patch.stop)
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("DJANGO_SETTINGS_MODULE", "club.settings")
+        from django.core.wsgi import get_wsgi_application
+        from django.core.servers.basehttp import WSGIRequestHandler
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), GameClubHandler)
-        self.addCleanup(self.server.server_close)
-        thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
+        application = get_wsgi_application()
+        from club.management.commands.runserver import TimeoutWSGIServer
+
+        class TestServer(ThreadingMixIn, TimeoutWSGIServer):
+            daemon_threads = True
+
+        cls.server = TestServer(("127.0.0.1", 0), WSGIRequestHandler)
+        cls.addClassCleanup(cls.server.server_close)
+        cls.server.set_app(application)
+        thread = Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(self.server.shutdown)
+        cls.addClassCleanup(thread.join)
+        cls.addClassCleanup(cls.server.shutdown)
 
-    def request(self, method, path, expected_status, data=None):
-        body = json.dumps(data) if data is not None else None
-        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+    def setUp(self):
+        self.service = GameClubService(InMemoryRepository(Computer), InMemoryRepository(Booking))
+        api = patch("club.urls.api.service", self.service)
+        api.start()
+        self.addCleanup(api.stop)
+
+    def request(self, method, path, data=None, content_type="application/json", timeout=5):
+        connection = HTTPConnection(*self.server.server_address, timeout=timeout)
+        body = data if data is None or isinstance(data, bytes) else json.dumps(data)
+        headers = {"Content-Type": content_type} if body and content_type else {}
         try:
-            headers = {"Content-Type": "application/json"} if body else {}
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            result = json.loads(response.read())
-            if isinstance(expected_status, tuple):
-                self.assertIn(response.status, expected_status, result)
-            else:
-                self.assertEqual(response.status, expected_status, result)
-            return result
+            return response.status, json.load(response)
         finally:
             connection.close()
 
-    def create_computer(self):
-        return self.request("POST", "/computers", 201, {"name": "PC-1", "type": "Игровой"})
+    def test_invalid_id_cannot_delete_or_change_resource(self):
+        for index in range(10):
+            computer = self.service.create_computer(f"PC-{index + 1}", "Стандарт")
+            booking = self.service.create_booking(computer.id, "Иван", 1)
+            if index < 9:
+                self.service.complete_booking(booking.id)
 
-    def create_booking(self, computer_id, hours=3):
-        data = {"computer_id": computer_id, "customer_name": "Иван", "hours": hours}
-        return self.request("POST", "/bookings", 201, data)
+        for method, path in (
+            ("DELETE", "/computers/1_0"),
+            ("DELETE", "/bookings/1_0"),
+            ("POST", "/bookings/1_0/cancel"),
+            ("GET", "/computers/+10"),
+            ("GET", "/bookings?computer_id=1_0"),
+            ("GET", "/bookings?computer_id=%2010"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(method, path)[0], 400)
 
-    def test_booking_price_is_recalculated_when_hours_change(self):
-        computer = self.create_computer()
-        path = "/computers/" + str(computer["id"])
-        computer = self.request("PATCH", path, 200, {"type": "Стандарт"})
-        self.assertEqual(computer["hourly_price"], 100)
+        self.assertEqual(self.request("GET", "/bookings/10")[1]["status"], "Активно")
+        self.service.delete_booking(10)
+        self.assertEqual(self.request("DELETE", "/computers/1_0")[0], 400)
+        self.assertEqual(self.request("GET", "/computers/10")[1]["name"], "PC-10")
 
-        booking = self.create_booking(computer["id"])
+    def test_content_type_for_create_and_update(self):
+        data = {"name": "PC", "type": "Игровой"}
+        for content_type in ("text/plain", "application/jsonp", None):
+            with self.subTest(content_type=content_type):
+                self.assertEqual(self.request("POST", "/computers", data, content_type)[0], 415)
+        self.assertEqual(self.request("GET", "/computers"), (200, []))
+
+        status, pc = self.request("POST", "/computers", data, "application/json; charset=utf-8")
+        self.assertEqual(status, 201)
+        path = f"/computers/{pc['id']}"
+        self.assertEqual(self.request("PATCH", path, {"name": "Other"}, "text/plain")[0], 415)
+        self.assertEqual(self.request("GET", path), (200, pc))
+
+    def test_booking_price_and_state_after_valid_and_invalid_patch(self):
+        status, pc = self.request("POST", "/computers", {"name": "PC", "type": "Стандарт"})
+        self.assertEqual(status, 201)
+        computer_path = f"/computers/{pc['id']}"
+        data = {"computer_id": pc["id"], "customer_name": "Иван", "hours": 3}
+        status, booking = self.request("POST", "/bookings", data)
+        self.assertEqual(status, 201)
         self.assertEqual(booking["total_price"], 300)
-        booking_path = "/bookings/" + str(booking["id"])
-        updated = self.request("PATCH", booking_path, 200, {"hours": 5})
-        self.assertEqual(updated["total_price"], 500)
-        completed = self.request("POST", booking_path + "/complete", 200)
-        self.assertEqual(completed["status"], "Завершено")
-        self.assertEqual(self.request("GET", path, 200)["status"], "Доступен")
 
-    def test_cancel_releases_computer_for_new_booking(self):
-        computer = self.create_computer()
-        booking = self.create_booking(computer["id"])
-        cancelled = self.request("POST", f"/bookings/{booking['id']}/cancel", 200)
-        self.assertEqual(cancelled["status"], "Отменено")
+        path = f"/bookings/{booking['id']}"
+        status, updated = self.request("PATCH", path, {"hours": 6})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["total_price"], 600)
+        invalid = {"customer_name": "Пётр", "hours": 7}
+        self.assertEqual(self.request("PATCH", path, invalid)[0], 400)
+        self.assertEqual(self.request("GET", path), (200, updated))
+        self.assertEqual(self.request("GET", computer_path)[1]["status"], "Занят")
 
-        available = self.request("GET", f"/computers/{computer['id']}", 200)
-        self.assertEqual(available["status"], "Доступен")
-        new_booking = self.create_booking(computer["id"])
-        self.assertNotEqual(new_booking["id"], booking["id"])
-        self.assertEqual(new_booking["total_price"], 600)
+        self.assertEqual(self.request("POST", path + "/complete")[0], 200)
+        self.assertEqual(self.request("GET", computer_path), (200, pc))
 
-    def test_missing_resources_return_404(self):
-        for method, path, data in (
-            ("GET", "/computers/1", None),
-            ("GET", "/bookings/1", None),
-            ("PATCH", "/computers/1", {"name": "PC-1"}),
-            ("DELETE", "/bookings/1", None),
-            ("POST", "/bookings/1/complete", None),
-            ("POST", "/bookings/1/cancel", None),
-            ("POST", "/bookings", {"computer_id": 1, "customer_name": "Иван", "hours": 3}),
-        ):
-            with self.subTest(method=method, path=path):
-                self.assertIn("error", self.request(method, path, 404, data))
+    def test_only_public_fields_are_serialized(self):
+        @dataclass(frozen=True)
+        class InternalComputer(Computer):
+            internal_note: str = "private"
 
-    def test_invalid_field_types_return_400(self):
-        computer = self.create_computer()
-        booking_data = {"computer_id": computer["id"], "customer_name": "Иван", "hours": 3}
-        for path, data in (
-            ("/computers", {"name": None, "type": "Игровой"}),
-            ("/computers", {"name": "PC-2", "type": []}),
-            ("/bookings", {**booking_data, "computer_id": True}),
-            ("/bookings", {**booking_data, "computer_id": "1"}),
-            ("/bookings", {**booking_data, "customer_name": 100}),
-            ("/bookings", {**booking_data, "hours": True}),
-        ):
-            with self.subTest(path=path, data=data):
-                self.assertIn("error", self.request("POST", path, 400, data))
+        @dataclass(frozen=True)
+        class InternalBooking(Booking):
+            internal_note: str = "private"
 
-        computer_path = f"/computers/{computer['id']}"
-        self.assertIn("error", self.request("PATCH", computer_path, 400, {"name": None}))
-        self.assertEqual(self.request("GET", computer_path, 200), computer)
-        self.assertEqual(self.request("GET", "/bookings", 200), [])
+        service = GameClubService(InMemoryRepository(InternalComputer), InMemoryRepository(InternalBooking))
+        pc = service.create_computer("PC", "Стандарт")
+        booking = service.create_booking(pc.id, "Иван", 2)
+        expected_pc = {
+            "id": pc.id, "name": "PC", "type": "Стандарт", "status": "Занят",
+            "hourly_price": 100, "max_hours": 6,
+        }
+        expected_booking = {
+            "id": booking.id, "computer_id": pc.id, "customer_name": "Иван",
+            "hours": 2, "total_price": 200, "status": "Активно",
+        }
+        with patch("club.urls.api.service", service):
+            for path, expected in (("/computers", expected_pc), ("/bookings", expected_booking)):
+                self.assertEqual(self.request("GET", path), (200, [expected]))
+                self.assertEqual(self.request("GET", f"{path}/{expected['id']}"), (200, expected))
 
-    def test_invalid_patch_leaves_objects_unchanged(self):
-        computer = self.create_computer()
-        computer_path = f"/computers/{computer['id']}"
-        self.request("PATCH", computer_path, 400, {"name": "PC-2", "type": "Неизвестный"})
-        self.assertEqual(self.request("GET", computer_path, 200), computer)
+    def test_booking_actions_reject_bodies_without_changing_state(self):
+        pc = self.service.create_computer("PC", "Стандарт")
+        for action in ("cancel", "complete"):
+            booking = self.service.create_booking(pc.id, "Иван", 2)
+            path = f"/bookings/{booking.id}/{action}"
+            for data, media_type, expected in (
+                (b"{", "application/json", 400),
+                ({}, "application/json", 400),
+                (b"text", "text/plain", 415),
+                (b"text", None, 415),
+            ):
+                with self.subTest(action=action, data=data, media_type=media_type):
+                    status, result = self.request("POST", path, data, media_type)
+                    self.assertEqual(status, expected)
+                    self.assertIn("error", result)
+                    self.assertEqual(self.service.get_booking(booking.id), booking)
+                    self.assertEqual(self.service.get_computer(pc.id).status, "Занят")
+            self.assertEqual(self.request("POST", path)[0], 200)
+            self.assertEqual(self.service.get_computer(pc.id).status, "Доступен")
 
-        booking = self.create_booking(computer["id"])
-        booking_path = f"/bookings/{booking['id']}"
-        self.request("PATCH", booking_path, 400, {"customer_name": "Пётр", "hours": 0})
-        self.assertEqual(self.request("GET", booking_path, 200), booking)
+    def test_cancellation_between_filter_and_serialization(self):
+        from club.views import serialize_resource
 
-        self.request("PATCH", computer_path, 400, {"name": "PC-2", "type": "Стандарт"})
-        self.assertEqual(self.request("GET", computer_path, 200)["name"], computer["name"])
+        pc = self.service.create_computer("PC", "Стандарт")
+        booking = self.service.create_booking(pc.id, "Иван", 2)
+        path = "/bookings?" + urlencode({"status": "Активно"})
+        started, resume = Event(), Event()
 
+        def delayed_serialization(resource):
+            started.set()
+            if not resume.wait(3):
+                raise TimeoutError("Не дождались отмены бронирования")
+            return serialize_resource(resource)
 
-    def test_booking_limits_depend_on_computer_type(self):
-        standard = self.request("POST", "/computers", 201, {"name": "PC-S", "type": "Стандарт"})
-        gaming = self.create_computer()
-        data = {"computer_id": standard["id"], "customer_name": "Иван", "hours": 7}
-        self.request("POST", "/bookings", 400, data)
-        self.create_booking(standard["id"], hours=6)
-        booking = self.create_booking(gaming["id"], hours=12)
+        with patch("club.views.serialize_resource", delayed_serialization), ThreadPoolExecutor(1) as pool:
+            response = pool.submit(self.request, "GET", path)
+            try:
+                self.assertTrue(started.wait(3))
+                self.service.cancel_booking(booking.id)
+            finally:
+                resume.set()
+            status, records = response.result(timeout=5)
 
-        booking_path = f"/bookings/{booking['id']}"
-        self.request("PATCH", booking_path, 400, {"hours": 13})
-        self.assertEqual(self.request("GET", booking_path, 200), booking)
+        self.assertEqual(status, 200)
+        self.assertEqual([(b["id"], b["status"]) for b in records], [(booking.id, "Активно")])
+        self.assertEqual(self.request("GET", path), (200, []))
 
-    def test_slow_body_does_not_block_another_request(self):
-        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as conn:
-            conn.sendall(b"POST /computers HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{")
-            self.assertEqual(self.request("GET", "/computers", 200), [])
+    def test_incomplete_json_times_out_without_blocking_other_requests(self):
+        from django.conf import settings
+
+        with socket.create_connection(self.server.server_address, timeout=settings.REQUEST_TIMEOUT + 2) as conn:
+            conn.sendall(
+                b"POST /computers HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{"
+            )
+            self.assertEqual(self.request("GET", "/computers", timeout=1), (200, []))
             with HTTPResponse(conn) as response:
                 response.begin()
                 self.assertEqual(response.status, 408)
                 self.assertIn("error", json.load(response))
+        self.assertEqual(self.request("GET", "/computers"), (200, []))
 
-    def test_parallel_requests_cannot_book_same_computer_twice(self):
-        computer = self.create_computer()
-        data = {"computer_id": computer["id"], "customer_name": "Иван", "hours": 1}
+    def test_concurrent_http_bookings(self):
+        pc = self.service.create_computer("PC", "Стандарт")
+        start = Barrier(2, timeout=3)
+
+        def book(name):
+            start.wait()
+            data = {"computer_id": pc.id, "customer_name": name, "hours": 1}
+            return self.request("POST", "/bookings", data)
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(self.request, "POST", "/bookings", (201, 400), data)
-            second = pool.submit(self.request, "POST", "/bookings", (201, 400), data)
-            responses = [first.result(), second.result()]
+            results = list(pool.map(book, ["Иван", "Пётр"]))
 
-        self.assertEqual(sum("error" in result for result in responses), 1)
-        self.assertEqual(len(self.request("GET", "/bookings", 200)), 1)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(sorted(status for status, _ in results), [201, 400])
+        accepted = [item for status, item in results if status == 201]
+        self.assertEqual(self.request("GET", "/bookings"), (200, accepted))
+        self.assertEqual(self.request("GET", f"/computers/{pc.id}")[1]["status"], "Занят")

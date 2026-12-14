@@ -11,7 +11,13 @@ uv run --locked python manage.py runserver
 Юнит-тесты:
 
 ```bash
-uv run --locked python -m unittest -v
+uv run --locked python -m unittest test_service -v
+```
+
+HTTP-тесты запускают сервер на свободном порту:
+
+```bash
+uv run --locked python -m unittest test_api -v
 ```
 
 Для проверки API запустите сервер и в отдельном терминале выполните `bash requests.sh`. Скрипт рассчитан на свежий запуск сервера.

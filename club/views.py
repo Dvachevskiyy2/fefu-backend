@@ -1,12 +1,11 @@
 import json
 import re
 from functools import wraps
-from threading import Lock
 
 from django.conf import settings
 from django.http import JsonResponse, UnreadablePostError
 
-from models import ValidationError
+from models import Booking, Computer, ValidationError
 from service import NotFoundError
 
 
@@ -40,6 +39,8 @@ def method_not_allowed(*methods):
 
 
 def parse_id(value):
+    if not re.fullmatch(r"[0-9]+", value):
+        raise RequestError(400, "ID должен содержать только цифры")
     try:
         item_id = int(value)
     except ValueError:
@@ -68,6 +69,9 @@ def read_json(request):
     max_size = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
     if len(size) > len(str(max_size)) or int(size) > max_size:
         raise RequestError(413, "Тело запроса слишком большое")
+
+    if (request.content_type or "").lower() != "application/json":
+        raise RequestError(415, "Ожидается Content-Type: application/json")
 
     body_size = int(size)
     try:
@@ -111,17 +115,39 @@ def read_filters(request, allowed):
     return params
 
 
+def serialize_resource(resource):
+    if isinstance(resource, Computer):
+        return {
+            "id": resource.id,
+            "name": resource.name,
+            "type": resource.type,
+            "status": resource.status,
+            "hourly_price": resource.hourly_price,
+            "max_hours": resource.max_hours,
+        }
+    if isinstance(resource, Booking):
+        return {
+            "id": resource.id,
+            "computer_id": resource.computer_id,
+            "customer_name": resource.customer_name,
+            "hours": resource.hours,
+            "total_price": resource.total_price,
+            "status": resource.status,
+        }
+    raise TypeError("Неизвестный тип ресурса")
+
+
 class GameClubViews:
     def __init__(self, service):
         self.service = service
-        self.lock = Lock()
 
     def respond(self, operation, *args, status=200, message=None):
-        with self.lock:
-            data = operation(*args)
-            if message is not None:
-                data = {"message": message}
-            return JsonResponse(data, safe=False, status=status, json_dumps_params={"default": vars})
+        data = operation(*args)
+        if message is not None:
+            data = {"message": message}
+        return JsonResponse(
+            data, safe=False, status=status, json_dumps_params={"default": serialize_resource}
+        )
 
     @endpoint
     def computers(self, request):

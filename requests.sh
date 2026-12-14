@@ -24,6 +24,10 @@ json=(-H 'Content-Type: application/json')
 # Компьютеры: создание, чтение, фильтры, изменение и ошибки.
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-2","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+check 400 DELETE /computers/1_0
+check 400 GET '/bookings?computer_id=1_0'
+check 415 POST /computers -H 'Content-Type: text/plain' --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 415 PATCH /computers/1 -H 'Content-Type: text/plain' --data '{"name":"Wrong"}'
 check 200 GET /computers
 check 200 GET /computers/1
 check 405 PUT /computers/1

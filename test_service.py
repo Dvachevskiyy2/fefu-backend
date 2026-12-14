@@ -1,4 +1,7 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from time import sleep
 
 from models import Booking, Computer, ValidationError
 from repository import InMemoryRepository
@@ -11,6 +14,32 @@ class GameClubServiceTests(unittest.TestCase):
 
     def computer(self, computer_type="Стандарт"):
         return self.service.create_computer("PC-1", computer_type)
+
+    def test_concurrent_bookings_through_service(self):
+        class SlowBookingRepository(InMemoryRepository):
+            def create(self, *fields):
+                # Даём второму потоку время войти между проверкой и записью.
+                sleep(0.05)
+                return super().create(*fields)
+
+        service = GameClubService(InMemoryRepository(Computer), SlowBookingRepository(Booking))
+        computer = service.create_computer("PC-1", "Стандарт")
+        start = Barrier(2, timeout=3)
+
+        def book(name):
+            start.wait()
+            try:
+                return service.create_booking(computer.id, name, 1)
+            except ValidationError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(book, ["Иван", "Пётр"]))
+
+        accepted = [booking for booking in results if booking is not None]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(service.filter_bookings("Активно"), accepted)
+        self.assertEqual(service.get_computer(computer.id).status, "Занят")
 
     def test_create_and_update_computer(self):
         computer = self.computer()

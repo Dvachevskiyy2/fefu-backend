@@ -1,3 +1,6 @@
+from functools import wraps
+from threading import RLock
+
 from models import COMPUTER_TYPES, ValidationError
 
 
@@ -12,16 +15,29 @@ def validate_hours(hours, computer):
         raise ValidationError(f"Для типа «{computer.type}» максимум {computer.max_hours} ч.")
 
 
+def synchronized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 class GameClubService:
     def __init__(self, computers, bookings):
         self._computers = computers
         self._bookings = bookings
+        # Изменяющие операции вызывают get_computer и get_booking под той же блокировкой.
+        self._lock = RLock()
 
+    @synchronized
     def create_computer(self, name, computer_type):
         if not isinstance(name, str) or not name.strip():
             raise ValidationError("Имя компьютера должно быть непустой строкой")
         return self._computers.create(name, computer_type)
 
+    @synchronized
     def create_booking(self, computer_id, customer_name, hours):
         if type(computer_id) is not int or computer_id <= 0:
             raise ValidationError("ID компьютера должен быть положительным целым числом")
@@ -46,6 +62,7 @@ class GameClubService:
     def cancel_booking(self, booking_id):
         return self._finish_booking(booking_id, "Отменено")
 
+    @synchronized
     def _finish_booking(self, booking_id, status):
         booking = self.get_booking(booking_id)
         if booking.status != "Активно":
@@ -56,12 +73,14 @@ class GameClubService:
         computer.status = "Доступен"
         return booking
 
+    @synchronized
     def get_computer(self, computer_id):
         computer = self._computers.get(computer_id)
         if computer is None:
             raise NotFoundError("Компьютер не найден")
         return computer
 
+    @synchronized
     def filter_computers(self, computer_type=None, status=None):
         if computer_type is not None and (
             not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES
@@ -81,12 +100,14 @@ class GameClubService:
             result.append(computer)
         return result
 
+    @synchronized
     def get_booking(self, booking_id):
         booking = self._bookings.get(booking_id)
         if booking is None:
             raise NotFoundError("Бронирование не найдено")
         return booking
 
+    @synchronized
     def filter_bookings(self, status=None, computer_id=None):
         if status is not None and status not in ("Активно", "Завершено", "Отменено"):
             raise ValidationError("Неизвестный статус бронирования")
@@ -101,6 +122,7 @@ class GameClubService:
             result.append(booking)
         return result
 
+    @synchronized
     def update_computer(self, computer_id, name=None, computer_type=None):
         computer = self.get_computer(computer_id)
 
@@ -117,6 +139,7 @@ class GameClubService:
 
         return computer
 
+    @synchronized
     def update_booking(self, booking_id, customer_name=None, hours=None):
         booking = self.get_booking(booking_id)
 
@@ -137,6 +160,7 @@ class GameClubService:
 
         return booking
 
+    @synchronized
     def delete_booking(self, booking_id):
         booking = self.get_booking(booking_id)
 
@@ -146,6 +170,7 @@ class GameClubService:
 
         self._bookings.delete(booking_id)
 
+    @synchronized
     def delete_computer(self, computer_id):
         computer = self.get_computer(computer_id)
 

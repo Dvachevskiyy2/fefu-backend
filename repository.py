@@ -34,22 +34,33 @@ class InMemoryComputerRepository(InMemoryRepository):
 
 
 class InMemoryBookingRepository(InMemoryRepository):
-    def __init__(self, model, computers):
+    def __init__(self, model, computers, active_user_ids=()):
         super().__init__(model)
         self._computers = computers
+        self._active_user_ids = active_user_ids
 
-    def list_filtered(self, status=None, computer_id=None):
+    def active_owner_exists(self, owner_id):
+        return owner_id in self._active_user_ids
+
+    def get(self, item_id, owner_id=None):
+        booking = super().get(item_id)
+        if booking is not None and owner_id is not None and booking.owner_id != owner_id:
+            return None
+        return booking
+
+    def list_filtered(self, status=None, computer_id=None, owner_id=None):
         return [
             booking
             for booking in self.list()
             if (status is None or booking.status == status)
             and (computer_id is None or booking.computer_id == computer_id)
+            and (owner_id is None or booking.owner_id == owner_id)
         ]
 
-    def list_with_computers(self, status=None, computer_id=None):
+    def list_with_computers(self, status=None, computer_id=None, owner_id=None):
         return [
             (booking, self._computers.get(booking.computer_id))
-            for booking in self.list_filtered(status, computer_id)
+            for booking in self.list_filtered(status, computer_id, owner_id)
         ]
 
     def exists_for_computer(self, computer_id):

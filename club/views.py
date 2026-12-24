@@ -7,7 +7,7 @@ from django.db import IntegrityError, OperationalError
 from django.http import JsonResponse, UnreadablePostError
 
 from models import Booking, Computer, ValidationError
-from service import NotFoundError
+from service import ForbiddenError, NotFoundError
 
 
 class RequestError(ValueError):
@@ -23,6 +23,8 @@ def endpoint(view):
             return view(*args, **kwargs)
         except RequestError as error:
             return JsonResponse({"error": str(error)}, status=error.status)
+        except ForbiddenError as error:
+            return JsonResponse({"error": str(error)}, status=403)
         except NotFoundError as error:
             return JsonResponse({"error": str(error)}, status=404)
         except ValidationError as error:
@@ -41,11 +43,6 @@ def method_not_allowed(*methods):
         status=405,
         headers={"Allow": ", ".join(methods)},
     )
-
-
-def require_admin(request):
-    if not request.user.is_superuser:
-        raise RequestError(403, "Недостаточно прав")
 
 
 def parse_id(value):
@@ -184,7 +181,6 @@ class GameClubViews:
             params = read_filters(request, {"type", "status"})
             return self.respond(service.filter_computers, params.get("type"), params.get("status"))
         if request.method == "POST":
-            require_admin(request)
             data = read_fields(request, {"name", "type"})
             return self.respond(service.create_computer, data["name"], data["type"], status=201)
         return method_not_allowed("GET", "POST")
@@ -196,20 +192,17 @@ class GameClubViews:
         if request.method == "GET":
             return self.respond(service.get_computer, computer_id)
         if request.method == "PATCH":
-            require_admin(request)
             data = read_fields(request, {"name", "type"})
             return self.respond(
                 service.update_computer, computer_id, data.get("name"), data.get("type")
             )
         if request.method == "DELETE":
-            require_admin(request)
             return self.respond(service.delete_computer, computer_id, message="Компьютер удален")
         return method_not_allowed("GET", "PATCH", "DELETE")
 
     @endpoint
     def bookings(self, request):
         service = self.service_for(request.user)
-        require_admin(request)
         if request.method == "GET":
             params = read_filters(request, {"status", "computer_id", "include"})
             computer_id = parse_id(params["computer_id"]) if "computer_id" in params else None
@@ -238,7 +231,6 @@ class GameClubViews:
     @endpoint
     def booking(self, request, item_id):
         service = self.service_for(request.user)
-        require_admin(request)
         booking_id = parse_id(item_id)
         if request.method == "GET":
             return self.respond(service.get_booking, booking_id)
@@ -252,9 +244,17 @@ class GameClubViews:
         return method_not_allowed("GET", "PATCH", "DELETE")
 
     @endpoint
+    def assign_booking(self, request, item_id):
+        service = self.service_for(request.user)
+        if request.method != "POST":
+            return method_not_allowed("POST")
+        booking_id = parse_id(item_id)
+        data = read_fields(request, {"user_id"})
+        return self.respond(service.assign_booking, booking_id, data["user_id"])
+
+    @endpoint
     def move_booking(self, request, item_id):
         service = self.service_for(request.user)
-        require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
@@ -264,7 +264,6 @@ class GameClubViews:
     @endpoint
     def booking_action(self, request, item_id, action):
         service = self.service_for(request.user)
-        require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)

@@ -8,6 +8,10 @@ class NotFoundError(ValueError):
     pass
 
 
+class ForbiddenError(PermissionError):
+    pass
+
+
 def atomic_operation(operation):
     @wraps(operation)
     def run(self, *args, **kwargs):
@@ -48,8 +52,16 @@ class GameClubService:
         self._bookings = bookings
         self._transaction = transaction
 
+    def _require_admin(self):
+        if not self._actor.is_admin:
+            raise ForbiddenError("Недостаточно прав")
+
+    def _booking_filter(self):
+        return {} if self._actor.is_admin else {"owner_id": self._actor.id}
+
     @atomic_operation
     def create_computer(self, name, computer_type):
+        self._require_admin()
         validate_name(name, "Имя компьютера")
         validate_computer_type(computer_type)
         return self._computers.create(name, computer_type)
@@ -68,6 +80,20 @@ class GameClubService:
         total_price = hours * computer.hourly_price
         booking = self._bookings.create(computer_id, customer_name, hours, total_price, self._actor.id)
         self._computers.save(replace(computer, status="Занят"))
+        return booking
+
+    @atomic_operation
+    def assign_booking(self, booking_id, user_id):
+        self._require_admin()
+        validate_id(user_id)
+        booking = self.get_booking(booking_id)
+        if not booking.needs_assignment:
+            raise ValidationError("У бронирования уже есть владелец")
+        if not self._bookings.active_owner_exists(user_id):
+            raise NotFoundError("Пользователь не найден")
+
+        booking = replace(booking, owner_id=user_id, needs_assignment=False)
+        self._bookings.save(booking)
         return booking
 
     @atomic_operation
@@ -136,7 +162,7 @@ class GameClubService:
 
     def get_booking(self, booking_id):
         validate_id(booking_id)
-        booking = self._bookings.get(booking_id)
+        booking = self._bookings.get(booking_id, **self._booking_filter())
         if booking is None:
             raise NotFoundError("Бронирование не найдено")
         return booking
@@ -148,11 +174,12 @@ class GameClubService:
             raise ValidationError("Неизвестный статус бронирования")
 
         if include_computer:
-            return self._bookings.list_with_computers(status, computer_id)
-        return self._bookings.list_filtered(status, computer_id)
+            return self._bookings.list_with_computers(status, computer_id, **self._booking_filter())
+        return self._bookings.list_filtered(status, computer_id, **self._booking_filter())
 
     @atomic_operation
     def update_computer(self, computer_id, name=None, computer_type=None):
+        self._require_admin()
         computer = self.get_computer(computer_id)
 
         if name is not None:
@@ -202,6 +229,7 @@ class GameClubService:
 
     @atomic_operation
     def delete_computer(self, computer_id):
+        self._require_admin()
         computer = self.get_computer(computer_id)
 
         if computer.status == "Занят":

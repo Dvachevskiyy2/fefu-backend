@@ -1,3 +1,4 @@
+from django.contrib.auth import get_user_model
 from django.db import connection
 
 from models import Booking, Computer
@@ -6,11 +7,11 @@ from .models import BookingRecord, ComputerRecord
 
 
 class DatabaseRepository:
-    def get(self, item_id):
-        rows = self.table.objects.all()
+    def get(self, item_id, **filters):
+        rows = self.table.objects.filter(pk=item_id, **filters)
         if connection.in_atomic_block:
             rows = rows.select_for_update()
-        row = rows.filter(pk=item_id).first()
+        row = rows.first()
         return None if row is None else self.to_domain(row)
 
     def delete(self, item_id):
@@ -71,20 +72,27 @@ class BookingRepository(DatabaseRepository):
             status=booking.status,
         )
 
-    def _filtered_rows(self, status, computer_id):
+    def active_owner_exists(self, owner_id):
+        users = get_user_model().objects.select_for_update()
+        return users.filter(pk=owner_id, is_active=True).exists()
+
+    def _filtered_rows(self, status, computer_id, owner_id):
         rows = self.table.objects.order_by("pk")
+        if owner_id is not None:
+            rows = rows.filter(owner_id=owner_id)
         if status is not None:
             rows = rows.filter(status=status)
         if computer_id is not None:
             rows = rows.filter(computer_id=computer_id)
         return rows
 
-    def list_filtered(self, status=None, computer_id=None):
-        return [self.to_domain(row) for row in self._filtered_rows(status, computer_id)]
+    def list_filtered(self, status=None, computer_id=None, owner_id=None):
+        rows = self._filtered_rows(status, computer_id, owner_id)
+        return [self.to_domain(row) for row in rows]
 
     def exists_for_computer(self, computer_id):
         return self.table.objects.filter(computer_id=computer_id).exists()
 
-    def list_with_computers(self, status=None, computer_id=None):
-        rows = self._filtered_rows(status, computer_id).select_related("computer")
+    def list_with_computers(self, status=None, computer_id=None, owner_id=None):
+        rows = self._filtered_rows(status, computer_id, owner_id).select_related("computer")
         return [(self.to_domain(row), ComputerRepository.to_domain(row.computer)) for row in rows]

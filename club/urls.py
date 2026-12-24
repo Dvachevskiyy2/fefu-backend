@@ -3,13 +3,18 @@ from django.urls import path
 
 from service import GameClubService
 
-from . import views
+from . import auth_views, views
 from .storage import BookingRepository, ComputerRepository
 
 service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic)
 api = views.GameClubViews(service)
 
 urlpatterns = [
+    path("auth/csrf", auth_views.csrf),
+    path("auth/register", auth_views.register),
+    path("auth/login", auth_views.login),
+    path("auth/logout", auth_views.logout),
+    path("auth/me", auth_views.me),
     path("computers", api.computers),
     path("computers/<str:item_id>", api.computer),
     path("bookings", api.bookings),

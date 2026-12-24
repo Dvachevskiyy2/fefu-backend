@@ -18,9 +18,9 @@ class RequestError(ValueError):
 
 def endpoint(view):
     @wraps(view)
-    def wrapped(self, request, *args, **kwargs):
+    def wrapped(*args, **kwargs):
         try:
-            return view(self, request, *args, **kwargs)
+            return view(*args, **kwargs)
         except RequestError as error:
             return JsonResponse({"error": str(error)}, status=error.status)
         except NotFoundError as error:
@@ -41,6 +41,11 @@ def method_not_allowed(*methods):
         status=405,
         headers={"Allow": ", ".join(methods)},
     )
+
+
+def require_admin(request):
+    if not request.user.is_superuser:
+        raise RequestError(403, "Недостаточно прав")
 
 
 def parse_id(value):
@@ -80,6 +85,12 @@ def get_body_size(request):
 def require_json_type(request):
     if (request.content_type or "").lower() != "application/json":
         raise RequestError(415, "Ожидается Content-Type: application/json")
+
+
+def require_empty_body(request):
+    if get_body_size(request):
+        require_json_type(request)
+        raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
 
 
 def read_json(request):
@@ -170,6 +181,7 @@ class GameClubViews:
             params = read_filters(request, {"type", "status"})
             return self.respond(self.service.filter_computers, params.get("type"), params.get("status"))
         if request.method == "POST":
+            require_admin(request)
             data = read_fields(request, {"name", "type"})
             return self.respond(self.service.create_computer, data["name"], data["type"], status=201)
         return method_not_allowed("GET", "POST")
@@ -180,16 +192,19 @@ class GameClubViews:
         if request.method == "GET":
             return self.respond(self.service.get_computer, computer_id)
         if request.method == "PATCH":
+            require_admin(request)
             data = read_fields(request, {"name", "type"})
             return self.respond(
                 self.service.update_computer, computer_id, data.get("name"), data.get("type")
             )
         if request.method == "DELETE":
+            require_admin(request)
             return self.respond(self.service.delete_computer, computer_id, message="Компьютер удален")
         return method_not_allowed("GET", "PATCH", "DELETE")
 
     @endpoint
     def bookings(self, request):
+        require_admin(request)
         if request.method == "GET":
             params = read_filters(request, {"status", "computer_id", "include"})
             computer_id = parse_id(params["computer_id"]) if "computer_id" in params else None
@@ -217,6 +232,7 @@ class GameClubViews:
 
     @endpoint
     def booking(self, request, item_id):
+        require_admin(request)
         booking_id = parse_id(item_id)
         if request.method == "GET":
             return self.respond(self.service.get_booking, booking_id)
@@ -231,6 +247,7 @@ class GameClubViews:
 
     @endpoint
     def move_booking(self, request, item_id):
+        require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
@@ -239,12 +256,11 @@ class GameClubViews:
 
     @endpoint
     def booking_action(self, request, item_id, action):
+        require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
-        if get_body_size(request):
-            require_json_type(request)
-            raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
+        require_empty_body(request)
         operation = self.service.complete_booking if action == "complete" else self.service.cancel_booking
         return self.respond(operation, booking_id)
 

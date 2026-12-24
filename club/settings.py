@@ -1,12 +1,49 @@
 import os
+from pathlib import Path
 from secrets import token_urlsafe
+from tempfile import NamedTemporaryFile
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY") or token_urlsafe(32)
+
+def local_secret_key():
+    path = Path(__file__).resolve().parent.parent / ".django-secret-key"
+    if not path.exists():
+        # При одновременном запуске процессов сохраняем только первый готовый ключ.
+        with NamedTemporaryFile(dir=path.parent, prefix=path.name, delete=False) as tmp:
+            tmp.write(token_urlsafe(48).encode("ascii"))
+        try:
+            os.link(tmp.name, path)
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp.name)
+    return path.read_text(encoding="ascii").strip()
+
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY") or local_secret_key()
 DEBUG = False
+LANGUAGE_CODE = "ru"
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 
-INSTALLED_APPS = ["club"]
-MIDDLEWARE = ["django.middleware.common.CommonMiddleware"]
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "django.contrib.sessions",
+    "club",
+]
+MIDDLEWARE = [
+    "django.middleware.common.CommonMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "club.auth_views.ApiLoginRequiredMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+]
+CSRF_FAILURE_VIEW = "club.auth_views.csrf_failure"
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+]
 APPEND_SLASH = False
 ROOT_URLCONF = "club.urls"
 WSGI_APPLICATION = "club.wsgi.application"

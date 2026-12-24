@@ -5,6 +5,7 @@ import unittest
 if not os.environ.get("DJANGO_SETTINGS_MODULE"):
     raise unittest.SkipTest("Тесты с PostgreSQL запускаются через python manage.py test")
 
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
@@ -20,11 +21,15 @@ from .storage import BookingRepository, ComputerRepository
 class ApiTests(TestCase):
     @classmethod
     def setUpTestData(cls):
+        cls.admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
         cls.free = ComputerRecord.objects.create(id=10, name="PC-10", type="Игровой")
         cls.busy = ComputerRecord.objects.create(id=11, name="PC-11", type="Стандарт", status="Занят")
         cls.booking = BookingRecord.objects.create(
             id=10, computer=cls.busy, customer_name="Иван", hours=2, total_price=200
         )
+
+    def setUp(self):
+        self.client.force_login(self.admin)
 
     def state(self):
         return (
@@ -98,6 +103,7 @@ class ApiTests(TestCase):
 
 class BookingDatabaseTests(TransactionTestCase):
     def setUp(self):
+        self.client.force_login(get_user_model().objects.create_user(username="admin", is_superuser=True))
         self.service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic)
         self.source = self.service.create_computer("PC-1", "Стандарт")
         self.target = self.service.create_computer("PC-2", "Игровой")
@@ -119,11 +125,12 @@ class BookingDatabaseTests(TransactionTestCase):
 
     def test_computer_filters_run_in_database(self):
         ComputerRecord.objects.create(name="PC-3", type="Стандарт")
-        with self.assertNumQueries(1) as queries:
+        # Сессия, пользователь и один запрос за компьютерами.
+        with self.assertNumQueries(3) as queries:
             response = self.client.get("/computers", {"type": "Стандарт", "status": "Занят"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual([pc["id"] for pc in response.json()], [self.source.id])
-        self.assertIn(" WHERE ", queries.captured_queries[0]["sql"])
+        self.assertIn(" WHERE ", queries.captured_queries[-1]["sql"])
 
     def test_bad_ids_never_reach_the_database(self):
         with self.assertNumQueries(0):
@@ -178,8 +185,10 @@ class BookingDatabaseTests(TransactionTestCase):
 
     def test_expanded_list_uses_one_query_for_one_and_48_bookings(self):
         def check_list(expected_count):
-            with self.assertNumQueries(1):
+            # Два запроса авторизации и один JOIN при любом размере списка.
+            with self.assertNumQueries(3) as queries:
                 response = self.client.get("/bookings", {"include": "computer", "status": "Активно"})
+            self.assertIn("JOIN", queries.captured_queries[-1]["sql"])
             self.assertEqual(response.status_code, 200)
             items = response.json()
             self.assertEqual(len(items), expected_count)

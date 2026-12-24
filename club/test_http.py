@@ -10,6 +10,7 @@ if not os.environ.get("DJANGO_SETTINGS_MODULE"):
     raise unittest.SkipTest("HTTP-тесты запускаются через python manage.py test")
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.servers.basehttp import ThreadedWSGIServer
 from django.db import transaction
 from django.test import LiveServerTestCase, override_settings
@@ -33,10 +34,19 @@ class BookingHttpTests(LiveServerTestCase):
     host = "127.0.0.1"
     server_thread_class = ClubServerThread
 
+    def setUp(self):
+        admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
+        self.client.force_login(admin)
+        token = self.client.get("/auth/csrf").json()["csrfToken"]
+        cookies = "; ".join(f"{key}={value.value}" for key, value in self.client.cookies.items())
+        self.headers = {"Cookie": cookies, "X-CSRFToken": token}
+
     def request(self, method, path, data=None, timeout=6):
         client = HTTPConnection(self.host, self.server_thread.port, timeout=timeout)
         body = json.dumps(data) if data is not None else None
-        headers = {"Content-Type": "application/json"} if body else {}
+        headers = self.headers.copy()
+        if body:
+            headers["Content-Type"] = "application/json"
         try:
             client.request(method, path, body=body, headers=headers)
             response = client.getresponse()
@@ -57,9 +67,11 @@ class BookingHttpTests(LiveServerTestCase):
     def test_incomplete_body_times_out_without_blocking_other_requests(self):
         address = (self.host, self.server_thread.port)
         with socket.create_connection(address, timeout=settings.REQUEST_TIMEOUT + 2) as conn:
+            headers = "".join(f"{key}: {value}\r\n" for key, value in self.headers.items())
             conn.sendall(
                 b"POST /computers HTTP/1.1\r\nHost: localhost\r\n"
-                b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{"
+                + headers.encode("ascii")
+                + b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{"
             )
             self.assertEqual(self.request("GET", "/computers", timeout=1), (200, []))
             with HTTPResponse(conn) as response:

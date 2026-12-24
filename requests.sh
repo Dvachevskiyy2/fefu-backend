@@ -11,12 +11,23 @@ else
   py=(uv run --locked python)
 fi
 
+: "${ADMIN_USERNAME:?Укажите логин администратора в ADMIN_USERNAME}"
+: "${ADMIN_PASSWORD:?Укажите пароль администратора в ADMIN_PASSWORD}"
+cookies=$(mktemp)
+trap 'rm -f -- "$cookies"' EXIT
+
+get_csrf() {
+  curl --silent --show-error --fail --max-time 5 -b "$cookies" -c "$cookies" "$BASE_URL/auth/csrf" |
+    "${py[@]}" -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["csrfToken"])'
+}
+
 # После каждого запроса проверяем HTTP-код и показываем ответ.
 check() {
   local expected=$1 method=$2 path=$3 output status
   shift 3
 
   output=$(curl --silent --show-error --max-time 5 --request "$method" \
+    -b "$cookies" -c "$cookies" -H "X-CSRFToken: $csrf" \
     --write-out $'\n%{http_code}' "$@" "$BASE_URL$path")
   status=${output##*$'\n'}
   response=${output%$'\n'*}
@@ -29,6 +40,17 @@ check() {
 
 # Экранируем кириллицу в JSON и URL для совместимости с Git Bash на Windows.
 json=(-H 'Content-Type: application/json')
+
+csrf=$(get_csrf)
+check 401 GET /computers
+credentials=$("${py[@]}" -c '
+import json, os
+print(json.dumps({"username": os.environ["ADMIN_USERNAME"], "password": os.environ["ADMIN_PASSWORD"]}))
+')
+check 200 POST /auth/login "${json[@]}" --data-binary @- <<< "$credentials"
+unset credentials
+csrf=$(get_csrf)
+check 200 GET /auth/me
 
 created_id() {
   "${py[@]}" -c '
@@ -166,3 +188,5 @@ check 200 GET /computers
 check 200 GET /bookings
 check 405 GET "/bookings/$first/complete"
 check 404 GET /unknown
+check 200 POST /auth/logout
+check 401 GET /auth/me

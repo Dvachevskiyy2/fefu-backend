@@ -154,6 +154,8 @@ def serialize_resource(resource):
         return {
             "id": resource.id,
             "computer_id": resource.computer_id,
+            "owner_id": resource.owner_id,
+            "needs_assignment": resource.needs_assignment,
             "customer_name": resource.customer_name,
             "hours": resource.hours,
             "total_price": resource.total_price,
@@ -164,8 +166,8 @@ def serialize_resource(resource):
 
 
 class GameClubViews:
-    def __init__(self, service):
-        self.service = service
+    def __init__(self, service_for):
+        self.service_for = service_for
 
     def respond(self, operation, *args, status=200, message=None):
         data = operation(*args)
@@ -177,33 +179,36 @@ class GameClubViews:
 
     @endpoint
     def computers(self, request):
+        service = self.service_for(request.user)
         if request.method == "GET":
             params = read_filters(request, {"type", "status"})
-            return self.respond(self.service.filter_computers, params.get("type"), params.get("status"))
+            return self.respond(service.filter_computers, params.get("type"), params.get("status"))
         if request.method == "POST":
             require_admin(request)
             data = read_fields(request, {"name", "type"})
-            return self.respond(self.service.create_computer, data["name"], data["type"], status=201)
+            return self.respond(service.create_computer, data["name"], data["type"], status=201)
         return method_not_allowed("GET", "POST")
 
     @endpoint
     def computer(self, request, item_id):
+        service = self.service_for(request.user)
         computer_id = parse_id(item_id)
         if request.method == "GET":
-            return self.respond(self.service.get_computer, computer_id)
+            return self.respond(service.get_computer, computer_id)
         if request.method == "PATCH":
             require_admin(request)
             data = read_fields(request, {"name", "type"})
             return self.respond(
-                self.service.update_computer, computer_id, data.get("name"), data.get("type")
+                service.update_computer, computer_id, data.get("name"), data.get("type")
             )
         if request.method == "DELETE":
             require_admin(request)
-            return self.respond(self.service.delete_computer, computer_id, message="Компьютер удален")
+            return self.respond(service.delete_computer, computer_id, message="Компьютер удален")
         return method_not_allowed("GET", "PATCH", "DELETE")
 
     @endpoint
     def bookings(self, request):
+        service = self.service_for(request.user)
         require_admin(request)
         if request.method == "GET":
             params = read_filters(request, {"status", "computer_id", "include"})
@@ -213,16 +218,16 @@ class GameClubViews:
                 raise RequestError(400, "Допустимое значение include: computer")
             status = params.get("status")
             if include == "computer":
-                pairs = self.service.filter_bookings(status, computer_id, include_computer=True)
+                pairs = service.filter_bookings(status, computer_id, include_computer=True)
                 return JsonResponse([
                     {**serialize_resource(booking), "computer": serialize_resource(computer)}
                     for booking, computer in pairs
                 ], safe=False)
-            return self.respond(self.service.filter_bookings, status, computer_id)
+            return self.respond(service.filter_bookings, status, computer_id)
         if request.method == "POST":
             data = read_fields(request, {"computer_id", "customer_name", "hours"})
             return self.respond(
-                self.service.create_booking,
+                service.create_booking,
                 data["computer_id"],
                 data["customer_name"],
                 data["hours"],
@@ -232,36 +237,39 @@ class GameClubViews:
 
     @endpoint
     def booking(self, request, item_id):
+        service = self.service_for(request.user)
         require_admin(request)
         booking_id = parse_id(item_id)
         if request.method == "GET":
-            return self.respond(self.service.get_booking, booking_id)
+            return self.respond(service.get_booking, booking_id)
         if request.method == "PATCH":
             data = read_fields(request, {"customer_name", "hours"})
             return self.respond(
-                self.service.update_booking, booking_id, data.get("customer_name"), data.get("hours")
+                service.update_booking, booking_id, data.get("customer_name"), data.get("hours")
             )
         if request.method == "DELETE":
-            return self.respond(self.service.delete_booking, booking_id, message="Бронирование удалено")
+            return self.respond(service.delete_booking, booking_id, message="Бронирование удалено")
         return method_not_allowed("GET", "PATCH", "DELETE")
 
     @endpoint
     def move_booking(self, request, item_id):
+        service = self.service_for(request.user)
         require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
         data = read_fields(request, {"computer_id"})
-        return self.respond(self.service.move_booking, booking_id, data["computer_id"])
+        return self.respond(service.move_booking, booking_id, data["computer_id"])
 
     @endpoint
     def booking_action(self, request, item_id, action):
+        service = self.service_for(request.user)
         require_admin(request)
         if request.method != "POST":
             return method_not_allowed("POST")
         booking_id = parse_id(item_id)
         require_empty_body(request)
-        operation = self.service.complete_booking if action == "complete" else self.service.cancel_booking
+        operation = service.complete_booking if action == "complete" else service.cancel_booking
         return self.respond(operation, booking_id)
 
 

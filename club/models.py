@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
@@ -23,6 +24,8 @@ class ComputerRecord(models.Model):
 
 class BookingRecord(models.Model):
     computer = models.ForeignKey(ComputerRecord, on_delete=models.PROTECT, related_name="bookings")
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="bookings")
+    needs_assignment = models.BooleanField(default=False)
     customer_name = models.TextField()
     hours = models.PositiveIntegerField()
     total_price = models.PositiveIntegerField()

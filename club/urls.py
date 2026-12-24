@@ -1,13 +1,19 @@
 from django.db import transaction
 from django.urls import path
 
+from models import Actor
 from service import GameClubService
 
 from . import auth_views, views
 from .storage import BookingRepository, ComputerRepository
 
-service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic)
-api = views.GameClubViews(service)
+
+def service_for(user):
+    actor = Actor(user.pk, is_admin=user.is_superuser)
+    return GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic, actor)
+
+
+api = views.GameClubViews(service_for)
 
 urlpatterns = [
     path("auth/csrf", auth_views.csrf),

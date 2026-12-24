@@ -18,7 +18,7 @@ from django.test.testcases import LiveServerThread
 
 from .management.commands.runserver import TimeoutWSGIServer
 from .models import BookingRecord, ComputerRecord
-from .urls import service
+from .urls import service_for
 
 
 class ClubServer(TimeoutWSGIServer, ThreadedWSGIServer):
@@ -37,6 +37,7 @@ class BookingHttpTests(LiveServerTestCase):
     def setUp(self):
         admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
         self.client.force_login(admin)
+        self.service = service_for(admin)
         token = self.client.get("/auth/csrf").json()["csrfToken"]
         cookies = "; ".join(f"{key}={value.value}" for key, value in self.client.cookies.items())
         self.headers = {"Cookie": cookies, "X-CSRFToken": token}
@@ -81,7 +82,7 @@ class BookingHttpTests(LiveServerTestCase):
         self.assertEqual(self.request("GET", "/computers"), (200, []))
 
     def test_only_one_request_can_book_a_computer(self):
-        pc = service.create_computer("PC", "Стандарт")
+        pc = self.service.create_computer("PC", "Стандарт")
         results = self.parallel_posts(
             ("/bookings", {"computer_id": pc.id, "customer_name": "Иван", "hours": 1}),
             ("/bookings", {"computer_id": pc.id, "customer_name": "Пётр", "hours": 2}),
@@ -89,48 +90,48 @@ class BookingHttpTests(LiveServerTestCase):
         self.assertEqual(sorted(status for status, _ in results), [201, 400])
         accepted = [item for status, item in results if status == 201]
         self.assertEqual(self.request("GET", "/bookings"), (200, accepted))
-        self.assertEqual(service.get_computer(pc.id).status, "Занят")
+        self.assertEqual(self.service.get_computer(pc.id).status, "Занят")
 
     def test_two_transfers_to_one_computer(self):
-        a = service.create_computer("A", "Стандарт")
-        b = service.create_computer("B", "Стандарт")
-        target = service.create_computer("C", "Игровой")
-        first = service.create_booking(a.id, "Иван", 2)
-        second = service.create_booking(b.id, "Пётр", 2)
+        a = self.service.create_computer("A", "Стандарт")
+        b = self.service.create_computer("B", "Стандарт")
+        target = self.service.create_computer("C", "Игровой")
+        first = self.service.create_booking(a.id, "Иван", 2)
+        second = self.service.create_booking(b.id, "Пётр", 2)
         results = self.parallel_posts(
             (f"/bookings/{first.id}/move", {"computer_id": target.id}),
             (f"/bookings/{second.id}/move", {"computer_id": target.id}),
         )
         self.assertEqual(sorted(code for code, _ in results), [200, 400])
         for booking, (code, _) in zip((first, second), results):
-            saved = service.get_booking(booking.id)
-            source = service.get_computer(booking.computer_id)
+            saved = self.service.get_booking(booking.id)
+            source = self.service.get_computer(booking.computer_id)
             if code == 200:
                 self.assertEqual((saved.computer_id, saved.transfer_count, saved.total_price), (target.id, 1, 400))
                 self.assertEqual(source.status, "Доступен")
             else:
                 self.assertEqual(saved, booking)
                 self.assertEqual(source.status, "Занят")
-        self.assertEqual(service.get_computer(target.id).status, "Занят")
+        self.assertEqual(self.service.get_computer(target.id).status, "Занят")
 
     def test_move_and_cancel_leave_both_computers_free(self):
-        source = service.create_computer("A", "Стандарт")
-        target = service.create_computer("B", "Игровой")
-        booking = service.create_booking(source.id, "Иван", 2)
+        source = self.service.create_computer("A", "Стандарт")
+        target = self.service.create_computer("B", "Игровой")
+        booking = self.service.create_booking(source.id, "Иван", 2)
         path = f"/bookings/{booking.id}"
         move, cancel = self.parallel_posts(
             (path + "/move", {"computer_id": target.id}), (path + "/cancel", None)
         )
         self.assertEqual(cancel[0], 200)
         self.assertIn(move[0], (200, 400))
-        saved = service.get_booking(booking.id)
+        saved = self.service.get_booking(booking.id)
         self.assertEqual(saved.status, "Отменено")
         self.assertEqual(saved.transfer_count, int(move[0] == 200))
         self.assertEqual(saved.computer_id, target.id if move[0] == 200 else source.id)
-        self.assertEqual(service.filter_computers(status="Занят"), [])
+        self.assertEqual(self.service.filter_computers(status="Занят"), [])
 
     def test_lock_timeout_does_not_create_a_booking_after_release(self):
-        pc = service.create_computer("PC", "Стандарт")
+        pc = self.service.create_computer("PC", "Стандарт")
         data = {"computer_id": pc.id, "customer_name": "Иван", "hours": 1}
         with transaction.atomic():
             ComputerRecord.objects.select_for_update().get(pk=pc.id)
@@ -139,5 +140,5 @@ class BookingHttpTests(LiveServerTestCase):
             self.assertIn("error", result)
 
         self.assertFalse(BookingRecord.objects.exists())
-        self.assertEqual(service.get_computer(pc.id).status, "Доступен")
+        self.assertEqual(self.service.get_computer(pc.id).status, "Доступен")
         self.assertEqual(self.request("POST", "/bookings", data)[0], 201)

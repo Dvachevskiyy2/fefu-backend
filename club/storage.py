@@ -48,18 +48,22 @@ class BookingRepository(DatabaseRepository):
     def to_domain(row):
         return Booking(
             row.pk, row.computer_id, row.customer_name, row.hours, row.total_price,
+            owner_id=row.owner_id, needs_assignment=row.needs_assignment,
             transfer_count=row.transfer_count, status=row.status,
         )
 
-    def create(self, computer_id, customer_name, hours, total_price):
+    def create(self, computer_id, customer_name, hours, total_price, owner_id):
         row = self.table.objects.create(
-            computer_id=computer_id, customer_name=customer_name, hours=hours, total_price=total_price
+            computer_id=computer_id, customer_name=customer_name, hours=hours,
+            total_price=total_price, owner_id=owner_id,
         )
         return self.to_domain(row)
 
     def save(self, booking):
         self.table.objects.filter(pk=booking.id).update(
             computer_id=booking.computer_id,
+            owner_id=booking.owner_id,
+            needs_assignment=booking.needs_assignment,
             customer_name=booking.customer_name,
             hours=booking.hours,
             total_price=booking.total_price,

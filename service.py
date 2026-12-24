@@ -41,7 +41,9 @@ def validate_hours(hours, computer):
 
 
 class GameClubService:
-    def __init__(self, computers, bookings, transaction):
+    def __init__(self, computers, bookings, transaction, actor):
+        validate_id(actor.id)
+        self._actor = actor
         self._computers = computers
         self._bookings = bookings
         self._transaction = transaction
@@ -64,7 +66,7 @@ class GameClubService:
         validate_hours(hours, computer)
 
         total_price = hours * computer.hourly_price
-        booking = self._bookings.create(computer_id, customer_name, hours, total_price)
+        booking = self._bookings.create(computer_id, customer_name, hours, total_price, self._actor.id)
         self._computers.save(replace(computer, status="Занят"))
         return booking
 

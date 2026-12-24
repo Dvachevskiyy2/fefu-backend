@@ -2,7 +2,7 @@ import unittest
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 
-from models import Booking, Computer, ValidationError
+from models import Actor, Booking, Computer, ValidationError
 from repository import InMemoryBookingRepository, InMemoryComputerRepository
 from service import GameClubService, NotFoundError
 
@@ -11,7 +11,8 @@ class GameClubServiceTests(unittest.TestCase):
     def setUp(self):
         computers = InMemoryComputerRepository(Computer)
         bookings = InMemoryBookingRepository(Booking, computers)
-        self.service = GameClubService(computers, bookings, nullcontext)
+        self.actor = Actor(1, is_admin=True)
+        self.service = GameClubService(computers, bookings, nullcontext, self.actor)
 
     def computer(self, computer_type="Стандарт"):
         return self.service.create_computer("PC-1", computer_type)
@@ -23,7 +24,7 @@ class GameClubServiceTests(unittest.TestCase):
         computers = InMemoryComputerRepository(Computer)
         bookings = InMemoryBookingRepository(Booking, computers)
         with self.assertRaises(TypeError):
-            GameClubService(computers, bookings)
+            GameClubService(computers, bookings, actor=self.actor)
 
     def test_ids_must_be_positive_integers(self):
         computer = self.computer()
@@ -65,6 +66,17 @@ class GameClubServiceTests(unittest.TestCase):
         self.service.cancel_booking(booking.id)
         self.assertEqual(active.status, "Активно")
         self.assertEqual(self.service.filter_bookings("Активно"), [])
+
+    def test_booking_owner_is_independent_of_customer_name(self):
+        pc = self.computer()
+        target = self.computer("Игровой")
+        booking = self.service.create_booking(pc.id, "Иван", 2)
+        self.assertEqual(booking.owner_id, self.actor.id)
+        self.assertFalse(booking.needs_assignment)
+        self.service.update_booking(booking.id, customer_name="Ирина")
+        self.service.move_booking(booking.id, target.id)
+        self.service.complete_booking(booking.id)
+        self.assertEqual(self.service.get_booking(booking.id).owner_id, self.actor.id)
 
     def test_create_and_update_computer(self):
         computer = self.computer()

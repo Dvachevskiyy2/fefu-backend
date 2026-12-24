@@ -17,6 +17,12 @@ def validate_computer_type(computer_type):
 
 
 @dataclass(frozen=True, slots=True)
+class Actor:
+    id: int
+    is_admin: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Computer:
     id: int
     name: str
@@ -39,5 +45,7 @@ class Booking:
     customer_name: str
     hours: int
     total_price: int
+    owner_id: int
+    needs_assignment: bool = False
     transfer_count: int = 0
     status: str = "Активно"

@@ -11,7 +11,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase
 
-from models import ValidationError
+from models import Actor, ValidationError
 from service import GameClubService
 
 from .models import BookingRecord, ComputerRecord
@@ -25,7 +25,7 @@ class ApiTests(TestCase):
         cls.free = ComputerRecord.objects.create(id=10, name="PC-10", type="Игровой")
         cls.busy = ComputerRecord.objects.create(id=11, name="PC-11", type="Стандарт", status="Занят")
         cls.booking = BookingRecord.objects.create(
-            id=10, computer=cls.busy, customer_name="Иван", hours=2, total_price=200
+            id=10, computer=cls.busy, owner=cls.admin, customer_name="Иван", hours=2, total_price=200
         )
 
     def setUp(self):
@@ -85,6 +85,19 @@ class ApiTests(TestCase):
                     self.assertEqual(response.status_code, code)
                     self.assertEqual(self.state(), before)
 
+    def test_owner_comes_from_session_only(self):
+        data = {"computer_id": self.free.pk, "customer_name": "Иван", "hours": 1}
+        before = self.state()
+        for field in ("owner_id", "owner", "needs_assignment"):
+            response = self.client.post("/bookings", {**data, field: 12}, content_type="application/json")
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.state(), before)
+        response = self.client.post("/bookings", data, content_type="application/json")
+        self.assertEqual(response.status_code, 201)
+        saved = BookingRecord.objects.get(pk=response.json()["id"])
+        self.assertEqual(saved.owner_id, self.admin.pk)
+        self.assertFalse(saved.needs_assignment)
+
     def test_exact_public_fields_including_related_computer(self):
         pc = {
             "id": 11, "name": "PC-11", "type": "Стандарт", "status": "Занят",
@@ -93,6 +106,7 @@ class ApiTests(TestCase):
         booking = {
             "id": 10, "computer_id": 11, "customer_name": "Иван", "hours": 2,
             "total_price": 200, "transfer_count": 0, "status": "Активно",
+            "owner_id": self.admin.id, "needs_assignment": False,
         }
         self.assertEqual(self.client.get("/computers/11").json(), pc)
         self.assertEqual(self.client.get("/computers", {"status": "Занят"}).json(), [pc])
@@ -103,8 +117,10 @@ class ApiTests(TestCase):
 
 class BookingDatabaseTests(TransactionTestCase):
     def setUp(self):
-        self.client.force_login(get_user_model().objects.create_user(username="admin", is_superuser=True))
-        self.service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic)
+        self.admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
+        self.client.force_login(self.admin)
+        self.actor = Actor(self.admin.pk, is_admin=True)
+        self.service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic, self.actor)
         self.source = self.service.create_computer("PC-1", "Стандарт")
         self.target = self.service.create_computer("PC-2", "Игровой")
         self.booking = self.service.create_booking(self.source.id, "Иван", 3)
@@ -118,6 +134,7 @@ class BookingDatabaseTests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         saved = BookingRecord.objects.select_related("computer").get(pk=self.booking.id)
         self.assertEqual(saved.computer_id, self.target.id)
+        self.assertEqual(saved.owner_id, self.admin.pk)
         self.assertEqual(saved.computer.status, "Занят")
         self.assertEqual(saved.total_price, 600)
         self.assertEqual(saved.transfer_count, 1)
@@ -158,7 +175,7 @@ class BookingDatabaseTests(TransactionTestCase):
                 super().save(booking)
                 raise RuntimeError("Ошибка после записи брони")
 
-        service = GameClubService(ComputerRepository(), FailingRepository(), transaction.atomic)
+        service = GameClubService(ComputerRepository(), FailingRepository(), transaction.atomic, self.actor)
         with self.assertRaisesRegex(RuntimeError, "Ошибка после записи"):
             service.move_booking(self.booking.id, self.target.id)
 
@@ -168,6 +185,11 @@ class BookingDatabaseTests(TransactionTestCase):
         self.assertEqual(saved.transfer_count, 0)
         self.assertEqual(ComputerRecord.objects.get(pk=self.source.id).status, "Занят")
         self.assertEqual(ComputerRecord.objects.get(pk=self.target.id).status, "Доступен")
+
+    def test_booking_owner_cannot_be_deleted(self):
+        with self.assertRaises(ProtectedError):
+            self.admin.delete()
+        self.assertEqual(BookingRecord.objects.get(pk=self.booking.id).owner_id, self.admin.pk)
 
     def test_foreign_key_and_protected_delete(self):
         with self.assertRaises(ProtectedError):
@@ -179,7 +201,7 @@ class BookingDatabaseTests(TransactionTestCase):
     def test_database_rejects_second_active_booking(self):
         with self.assertRaises(IntegrityError):
             BookingRecord.objects.create(
-                computer_id=self.source.id, customer_name="Пётр", hours=2, total_price=200
+                owner=self.admin, computer_id=self.source.id, customer_name="Пётр", hours=2, total_price=200
             )
         self.assertEqual(BookingRecord.objects.count(), 1)
 
@@ -202,7 +224,7 @@ class BookingDatabaseTests(TransactionTestCase):
             for i in range(47)
         ])
         BookingRecord.objects.bulk_create([
-            BookingRecord(computer=pc, customer_name="Клиент", hours=1, total_price=200)
+            BookingRecord(computer=pc, owner=self.admin, customer_name="Клиент", hours=1, total_price=200)
             for pc in computers
         ])
         check_list(48)
@@ -223,8 +245,13 @@ class BookingMigrationTests(TransactionTestCase):
             computer=pc, customer_name="Иван", hours=2, total_price=200
         )
 
+        namesake = get_user_model().objects.create_user(username="Иван")
         self.restore_schema(latest)
         saved = BookingRecord.objects.get(pk=booking.pk)
+        self.assertTrue(saved.needs_assignment)
+        self.assertNotEqual(saved.owner_id, namesake.pk)
+        self.assertFalse(saved.owner.is_active)
+        self.assertFalse(saved.owner.has_usable_password())
         self.assertEqual(saved.computer_id, pc.pk)
         self.assertEqual(saved.computer.name, "PC-1")
         self.assertEqual(saved.computer.status, "Занят")

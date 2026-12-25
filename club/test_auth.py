@@ -53,8 +53,14 @@ class AuthTests(TestCase):
                 result = self.client.get(path)
                 self.assertEqual(result.status_code, 401)
                 self.assertIn("error", result.json())
-        for path in ("/computers", "/bookings", "/bookings/1/move", "/auth/logout"):
+        for path in (
+            "/computers", "/bookings", "/bookings/1/move", "/bookings/1/complete",
+            "/bookings/1/cancel", "/bookings/1/assign", "/auth/logout",
+        ):
             self.assertEqual(self.client.post(path).status_code, 401)
+        for path in ("/computers/1", "/bookings/1"):
+            self.assertEqual(self.client.patch(path).status_code, 401)
+            self.assertEqual(self.client.delete(path).status_code, 401)
         self.assertFalse(ComputerRecord.objects.exists())
 
     def test_duplicate_login_and_invalid_password(self):

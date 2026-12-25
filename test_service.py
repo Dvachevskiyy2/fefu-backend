@@ -1,10 +1,10 @@
 import unittest
 from contextlib import nullcontext
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 from models import Actor, Booking, Computer, ValidationError
 from repository import InMemoryBookingRepository, InMemoryComputerRepository
-from service import GameClubService, NotFoundError
+from service import ForbiddenError, GameClubService, NotFoundError
 
 
 class GameClubServiceTests(unittest.TestCase):
@@ -301,6 +301,73 @@ class GameClubServiceTests(unittest.TestCase):
             with self.subTest(operation=operation.__name__):
                 with self.assertRaises(NotFoundError):
                     operation(999)
+
+
+class AccessTests(unittest.TestCase):
+    def setUp(self):
+        computers = InMemoryComputerRepository(Computer)
+        self.bookings = InMemoryBookingRepository(Booking, computers, active_user_ids={1, 2, 3})
+        self.admin = GameClubService(computers, self.bookings, nullcontext, Actor(1, is_admin=True))
+        self.owner = GameClubService(computers, self.bookings, nullcontext, Actor(2))
+        self.other = GameClubService(computers, self.bookings, nullcontext, Actor(3))
+        self.pc = self.admin.create_computer("PC-1", "Стандарт")
+        self.free = self.admin.create_computer("PC-2", "Игровой")
+        self.booking = self.owner.create_booking(self.pc.id, "Иван", 2)
+
+    def test_only_admin_can_manage_computers(self):
+        before = self.admin.filter_computers()
+        self.assertEqual(self.owner.filter_computers(), before)
+        for operation, args in (
+            (self.owner.create_computer, ("PC-3", "Стандарт")),
+            (self.owner.update_computer, (self.free.id, "PC-3")),
+            (self.owner.delete_computer, (self.free.id,)),
+        ):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(ForbiddenError):
+                    operation(*args)
+                self.assertEqual(self.admin.filter_computers(), before)
+
+    def test_same_customer_name_does_not_grant_access(self):
+        second = self.other.create_booking(self.free.id, "Иван", 1)
+        self.assertEqual(self.booking.owner_id, 2)
+        self.assertEqual(self.owner.filter_bookings(), [self.booking])
+        self.assertEqual(self.other.filter_bookings("Активно", self.pc.id), [])
+        self.assertEqual(self.admin.filter_bookings(), [self.booking, second])
+        self.assertEqual(
+            self.other.filter_bookings(include_computer=True),
+            [(second, self.other.get_computer(self.free.id))],
+        )
+
+    def test_foreign_booking_is_hidden_for_every_operation(self):
+        before = self.admin.filter_computers()
+        for operation, args in (
+            (self.other.get_booking, ()),
+            (self.other.update_booking, ("Пётр", 3)),
+            (self.other.move_booking, (self.free.id,)),
+            (self.other.complete_booking, ()),
+            (self.other.cancel_booking, ()),
+            (self.other.delete_booking, ()),
+        ):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(NotFoundError):
+                    operation(self.booking.id, *args)
+                self.assertEqual(self.admin.filter_bookings(), [self.booking])
+                self.assertEqual(self.admin.filter_computers(), before)
+
+    def test_admin_can_assign_an_old_booking_only_once(self):
+        old = replace(self.booking, owner_id=4, needs_assignment=True, transfer_count=3)
+        self.bookings.save(old)
+        with self.assertRaises(ForbiddenError):
+            self.owner.assign_booking(old.id, 2)
+        with self.assertRaises(NotFoundError):
+            self.admin.assign_booking(old.id, 4)
+        self.assertEqual(self.admin.get_booking(old.id), old)
+        assigned = self.admin.assign_booking(old.id, 2)
+        self.assertEqual(assigned, replace(old, owner_id=2, needs_assignment=False))
+        with self.assertRaises(ValidationError):
+            self.admin.assign_booking(old.id, 3)
+        self.assertEqual(self.owner.get_booking(old.id), assigned)
+        self.assertEqual(self.other.filter_bookings(), [])
 
 
 if __name__ == "__main__":

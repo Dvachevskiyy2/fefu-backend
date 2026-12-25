@@ -58,6 +58,7 @@ class ApiTests(TestCase):
             ("POST", "/bookings", {"computer_id": 10, "customer_name": "Пётр", "hours": 1}),
             ("PATCH", "/bookings/10", {"hours": 3}),
             ("POST", "/bookings/10/move", {"computer_id": 10}),
+            ("POST", "/bookings/10/assign", {"user_id": self.admin.pk}),
         ):
             body = json.dumps(data).encode()
             for content_type in ("text/plain", "application/jsonp", ""):
@@ -206,7 +207,7 @@ class BookingDatabaseTests(TransactionTestCase):
         self.assertEqual(BookingRecord.objects.count(), 1)
 
     def test_expanded_list_uses_one_query_for_one_and_48_bookings(self):
-        def check_list(expected_count):
+        def check_list(expected_count, owner):
             # Два запроса авторизации и один JOIN при любом размере списка.
             with self.assertNumQueries(3) as queries:
                 response = self.client.get("/bookings", {"include": "computer", "status": "Активно"})
@@ -215,10 +216,11 @@ class BookingDatabaseTests(TransactionTestCase):
             items = response.json()
             self.assertEqual(len(items), expected_count)
             for item in items:
+                self.assertEqual(item["owner_id"], owner.pk)
                 self.assertEqual(item["computer"]["id"], item["computer_id"])
                 self.assertEqual(item["computer"]["status"], "Занят")
 
-        check_list(1)
+        check_list(1, self.admin)
         computers = ComputerRecord.objects.bulk_create([
             ComputerRecord(name=f"Игровой ПК {i}", type="Игровой", status="Занят")
             for i in range(47)
@@ -227,7 +229,15 @@ class BookingDatabaseTests(TransactionTestCase):
             BookingRecord(computer=pc, owner=self.admin, customer_name="Клиент", hours=1, total_price=200)
             for pc in computers
         ])
-        check_list(48)
+        check_list(48, self.admin)
+
+        player = get_user_model().objects.create_user(username="player")
+        self.client.force_login(player)
+        BookingRecord.objects.filter(pk=self.booking.id).update(owner=player)
+        check_list(1, player)
+        BookingRecord.objects.filter(computer__in=computers).update(owner=player)
+        self.service.create_booking(self.target.id, "Другой клиент", 1)
+        check_list(48, player)
 
 
 class BookingMigrationTests(TransactionTestCase):
@@ -259,6 +269,21 @@ class BookingMigrationTests(TransactionTestCase):
         self.assertEqual(saved.hours, 2)
         self.assertEqual(saved.total_price, 200)
         self.assertEqual(saved.transfer_count, 0)
+
+        path = f"/bookings/{saved.pk}"
+        self.client.force_login(namesake)
+        self.assertEqual(self.client.get(path).status_code, 404)
+        admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
+        self.client.force_login(admin)
+        before = self.client.get(path).json()
+        result = self.client.post(path + "/assign", {"user_id": namesake.pk}, content_type="application/json")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {**before, "owner_id": namesake.pk, "needs_assignment": False})
+        self.client.force_login(namesake)
+        self.assertEqual(self.client.get(path).json(), result.json())
+        response = self.client.post(path + "/cancel", b"", content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(ComputerRecord.objects.get(pk=pc.pk).status, "Доступен")
 
     @staticmethod
     def restore_schema(targets):

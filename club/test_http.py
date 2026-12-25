@@ -13,7 +13,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.servers.basehttp import ThreadedWSGIServer
 from django.db import transaction
-from django.test import LiveServerTestCase, override_settings
+from django.test import Client, LiveServerTestCase, override_settings
 from django.test.testcases import LiveServerThread
 
 from .management.commands.runserver import TimeoutWSGIServer
@@ -36,16 +36,20 @@ class BookingHttpTests(LiveServerTestCase):
 
     def setUp(self):
         admin = get_user_model().objects.create_user(username="admin", is_superuser=True)
-        self.client.force_login(admin)
         self.service = service_for(admin)
-        token = self.client.get("/auth/csrf").json()["csrfToken"]
-        cookies = "; ".join(f"{key}={value.value}" for key, value in self.client.cookies.items())
-        self.headers = {"Cookie": cookies, "X-CSRFToken": token}
+        self.headers = self.headers_for(admin)
 
-    def request(self, method, path, data=None, timeout=6):
+    def headers_for(self, user):
+        client = Client()
+        client.force_login(user)
+        token = client.get("/auth/csrf").json()["csrfToken"]
+        cookies = "; ".join(f"{key}={value.value}" for key, value in client.cookies.items())
+        return {"Cookie": cookies, "X-CSRFToken": token}
+
+    def request(self, method, path, data=None, headers=None, timeout=6):
         client = HTTPConnection(self.host, self.server_thread.port, timeout=timeout)
         body = json.dumps(data) if data is not None else None
-        headers = self.headers.copy()
+        headers = self.headers.copy() if headers is None else headers.copy()
         if body:
             headers["Content-Type"] = "application/json"
         try:
@@ -81,16 +85,52 @@ class BookingHttpTests(LiveServerTestCase):
                 self.assertIn("error", json.load(response))
         self.assertEqual(self.request("GET", "/computers"), (200, []))
 
-    def test_only_one_request_can_book_a_computer(self):
+    def test_only_one_user_can_book_a_computer(self):
         pc = self.service.create_computer("PC", "Стандарт")
+        first = get_user_model().objects.create_user(username="first")
+        second = get_user_model().objects.create_user(username="second")
+        sessions = [self.headers_for(first), self.headers_for(second)]
+        data = {"computer_id": pc.id, "customer_name": "Иван", "hours": 1}
         results = self.parallel_posts(
-            ("/bookings", {"computer_id": pc.id, "customer_name": "Иван", "hours": 1}),
-            ("/bookings", {"computer_id": pc.id, "customer_name": "Пётр", "hours": 2}),
+            ("/bookings", data, sessions[0]),
+            ("/bookings", data, sessions[1]),
         )
         self.assertEqual(sorted(status for status, _ in results), [201, 400])
-        accepted = [item for status, item in results if status == 201]
-        self.assertEqual(self.request("GET", "/bookings"), (200, accepted))
+        saved = BookingRecord.objects.get()
+        for user, headers, (status, item) in zip((first, second), sessions, results):
+            if status == 201:
+                self.assertEqual(saved.owner_id, user.pk)
+                self.assertEqual(item["owner_id"], user.pk)
+                self.assertEqual(self.request("GET", "/bookings"), (200, [item]))
+            expected = [item] if status == 201 else []
+            self.assertEqual(self.request("GET", "/bookings", headers=headers), (200, expected))
         self.assertEqual(self.service.get_computer(pc.id).status, "Занят")
+
+    def test_two_admins_cannot_assign_the_same_booking_twice(self):
+        users = get_user_model().objects
+        other_admin = users.create_user(username="admin2", is_superuser=True)
+        legacy = users.create_user(username="legacy", is_active=False)
+        first = users.create_user(username="first")
+        second = users.create_user(username="second")
+        pc = self.service.create_computer("PC", "Стандарт")
+        booking = BookingRecord.objects.create(
+            computer_id=pc.id, owner=legacy, needs_assignment=True, customer_name="Иван",
+            hours=2, total_price=200, status="Завершено", transfer_count=3,
+        )
+        path = f"/bookings/{booking.pk}/assign"
+        results = self.parallel_posts(
+            (path, {"user_id": first.pk}, self.headers),
+            (path, {"user_id": second.pk}, self.headers_for(other_admin)),
+        )
+        self.assertEqual(sorted(code for code, _ in results), [200, 400])
+        booking.refresh_from_db()
+        self.assertFalse(booking.needs_assignment)
+        self.assertEqual((booking.status, booking.transfer_count), ("Завершено", 3))
+        for user, (code, item) in zip((first, second), results):
+            if code == 200:
+                self.assertEqual(booking.owner_id, user.pk)
+                self.assertEqual(item["owner_id"], user.pk)
+            self.assertEqual(len(service_for(user).filter_bookings()), int(code == 200))
 
     def test_two_transfers_to_one_computer(self):
         a = self.service.create_computer("A", "Стандарт")

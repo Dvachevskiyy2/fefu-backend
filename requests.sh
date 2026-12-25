@@ -3,6 +3,17 @@ set -euo pipefail
 
 BASE_URL=${BASE_URL:-http://localhost:8000}
 
+# Запуск на тестовой базе: ADMIN_USERNAME=admin ADMIN_PASSWORD=... bash requests.sh
+# Каждый запуск регистрирует двух пользователей. Удаления аккаунтов в API нет.
+# Для разовой проверки назначения старой брони задайте оба ID явно:
+# LEGACY_BOOKING_ID — бронь после миграции, LEGACY_USER_ID — её настоящий владелец.
+if [[ -n ${LEGACY_BOOKING_ID:-} || -n ${LEGACY_USER_ID:-} ]]; then
+  if [[ ! ${LEGACY_BOOKING_ID:-} =~ ^[1-9][0-9]*$ || ! ${LEGACY_USER_ID:-} =~ ^[1-9][0-9]*$ ]]; then
+    echo "Укажите два положительных числа в LEGACY_BOOKING_ID и LEGACY_USER_ID" >&2
+    exit 1
+  fi
+fi
+
 if command -v python >/dev/null; then
   py=(python)
 elif command -v python3 >/dev/null; then
@@ -13,12 +24,19 @@ fi
 
 : "${ADMIN_USERNAME:?Укажите логин администратора в ADMIN_USERNAME}"
 : "${ADMIN_PASSWORD:?Укажите пароль администратора в ADMIN_PASSWORD}"
-cookies=$(mktemp)
-trap 'rm -f -- "$cookies"' EXIT
+sessions=$(mktemp -d)
+trap 'rm -f -- "$sessions/admin" "$sessions/ivan" "$sessions/petr"; rmdir "$sessions"' EXIT
 
 get_csrf() {
   curl --silent --show-error --fail --max-time 5 -b "$cookies" -c "$cookies" "$BASE_URL/auth/csrf" |
     "${py[@]}" -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["csrfToken"])'
+}
+
+use_session() {
+  cookies="$sessions/$1"
+  touch "$cookies"
+  csrf=$(get_csrf)
+  printf '\n--- %s ---\n' "$1"
 }
 
 # После каждого запроса проверяем HTTP-код и показываем ответ.
@@ -41,17 +59,6 @@ check() {
 # Экранируем кириллицу в JSON и URL для совместимости с Git Bash на Windows.
 json=(-H 'Content-Type: application/json')
 
-csrf=$(get_csrf)
-check 401 GET /computers
-credentials=$("${py[@]}" -c '
-import json, os
-print(json.dumps({"username": os.environ["ADMIN_USERNAME"], "password": os.environ["ADMIN_PASSWORD"]}))
-')
-check 200 POST /auth/login "${json[@]}" --data-binary @- <<< "$credentials"
-unset credentials
-csrf=$(get_csrf)
-check 200 GET /auth/me
-
 created_id() {
   "${py[@]}" -c '
 import json, sys
@@ -63,23 +70,86 @@ sys.stdout.write(str(item_id))
 ' <<< "$response"
 }
 
+sign_in() {
+  check 200 POST /auth/login "${json[@]}" --data-binary @- <<< "$1"
+  local profile=$response
+  csrf=$(get_csrf)
+  check 200 GET /auth/me
+  expect_response "$profile"
+  "${py[@]}" -c '
+import json, sys
+if json.load(sys.stdin)["role"] != sys.argv[1]:
+    sys.exit("Неверная роль пользователя")
+' "$2" <<< "$response"
+}
+
+expect_response() {
+  "${py[@]}" -c '
+import json, sys
+expected, actual = json.load(sys.stdin)
+if expected != actual:
+    sys.exit(f"Ожидался ответ {expected}, получен {actual}")
+' <<< "[$1,$response]"
+}
+
+register_player() {
+  local credentials
+  use_session "$1"
+  credentials=$("${py[@]}" -c '
+import json, secrets, sys
+username = sys.argv[1] + "_" + secrets.token_hex(8)
+sys.stdout.write(json.dumps({"username": username, "password": secrets.token_urlsafe(24)}))
+' "$1")
+  check 401 POST /auth/login "${json[@]}" --data-binary @- <<< "$credentials"
+  check 201 POST /auth/register "${json[@]}" --data-binary @- <<< "$credentials"
+  local profile=$response
+  check 409 POST /auth/register "${json[@]}" --data-binary @- <<< "$credentials"
+  check 401 GET /auth/me
+  sign_in "$credentials" user
+  expect_response "$profile"
+}
+
+end_session() {
+  check 200 POST /auth/logout
+  check 401 GET /auth/me
+  check 401 GET /bookings
+}
+
 # Сверяем поля ответа с ожидаемыми значениями. Для списка проверяем единственную запись.
 check_booking() {
   "${py[@]}" -c '
 import json, sys
 
 booking = json.load(sys.stdin)
-booking_id, computer_id, price, transfers = map(int, sys.argv[1:])
+booking_id, computer_id, price, transfers, owner_id = map(int, sys.argv[1:])
 if isinstance(booking, list):
-    if len(booking) != 1 or booking[0]["computer"]["id"] != computer_id:
-        sys.exit("Неверная связь с компьютером")
+    if len(booking) != 1:
+        sys.exit("Ожидалась только своя бронь")
     booking = booking[0]
-expected = dict(id=booking_id, computer_id=computer_id, total_price=price, transfer_count=transfers)
+    if booking["computer"]["id"] != computer_id:
+        sys.exit("Неверная связь с компьютером")
+expected = dict(id=booking_id, computer_id=computer_id, total_price=price,
+                transfer_count=transfers, owner_id=owner_id, needs_assignment=False)
 for field, value in expected.items():
     if booking[field] != value:
         sys.exit(f"Неверное поле {field}, ожидалось {value}, получено {booking[field]}")
 ' "$@" <<< "$response"
 }
+
+# Гость, вход администратора и проверка CSRF.
+use_session admin
+check 401 GET /computers
+check 401 GET /bookings
+check 401 POST /bookings
+check 400 POST /auth/register "${json[@]}" --data '{"username":"test","password":"Example!9519","role":"admin"}'
+credentials=$("${py[@]}" -c '
+import json, os
+print(json.dumps({"username": os.environ["ADMIN_USERNAME"], "password": os.environ["ADMIN_PASSWORD"]}))
+')
+sign_in "$credentials" admin
+unset credentials
+csrf='' check 403 POST /auth/logout
+check 200 GET /auth/me
 
 # Компьютеры: создание, чтение, фильтры, изменение и ошибки.
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
@@ -119,24 +189,78 @@ check 413 POST /computers -H 'Content-Length: 65537'
 check 400 PATCH "/computers/$standard" "${json[@]}" --data '{"status":"\u0417\u0430\u043d\u044f\u0442"}'
 check 400 GET '/computers?status=unknown'
 
-# Бронирования: два разных лимита, чтение, фильтры и изменение.
+# Пользователь видит компьютеры, но управляет только своими бронями.
+register_player ivan
+ivan=$(created_id)
+check 200 GET /computers
+check 200 GET "/computers/$standard"
+before_pc=$response
+check 403 POST /computers "${json[@]}" --data '{"name":"PC","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 403 PATCH "/computers/$standard" "${json[@]}" --data '{"name":"Wrong"}'
+check 403 DELETE "/computers/$standard"
+check 200 GET "/computers/$standard"
+expect_response "$before_pc"
+check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":1,"owner_id":'"$ivan"'}'
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":7}'
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":3}'
 first=$(created_id)
-check_booking "$first" "$standard" 300 0
+check_booking "$first" "$standard" 300 0 "$ivan"
+before_booking=$response
+check 200 GET "/computers/$standard"
+busy_pc=$response
+check 200 GET "/computers/$spare"
+free_pc=$response
+
+# Другая сессия. Чужая бронь скрыта в списках и при обращении по ID.
+register_player petr
+petr=$(created_id)
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Petr","hours":7}'
 second=$(created_id)
-check_booking "$second" "$gaming" 1400 0
+check_booking "$second" "$gaming" 1400 0 "$petr"
+own_booking=$response
 check 200 GET /bookings
+expect_response "[$own_booking]"
+check 200 GET '/bookings?include=computer'
+check_booking "$second" "$gaming" 1400 0 "$petr"
+check 200 GET "/bookings?computer_id=$standard&include=computer"
+expect_response '[]'
+check 400 GET "/bookings?owner_id=$ivan"
+check 404 GET "/bookings/$missing_booking"
+missing_response=$response
+check 404 GET "/bookings/$first"
+expect_response "$missing_response"
+check 404 PATCH "/bookings/$first" "${json[@]}" --data '{"hours":2}'
+check 404 DELETE "/bookings/$first"
+check 404 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
+check 404 POST "/bookings/$first/complete"
+check 404 POST "/bookings/$first/cancel"
+check 403 POST "/bookings/$first/assign" "${json[@]}" --data '{"user_id":'"$petr"'}'
+check 400 PATCH "/bookings/$second" "${json[@]}" --data '{"owner_id":'"$ivan"'}'
+
+# Администратор видит обе брони. После отказов состояние не изменилось.
+use_session admin
+check 200 GET "/computers/$standard"
+expect_response "$busy_pc"
+check 200 GET "/computers/$spare"
+expect_response "$free_pc"
+check 200 GET "/bookings/$second"
+expect_response "$own_booking"
+check 400 POST "/bookings/$first/assign" "${json[@]}" --data '{"user_id":'"$petr"'}'
+check 404 POST "/bookings/$missing_booking/assign" "${json[@]}" --data '{"user_id":'"$ivan"'}'
 check 200 GET "/bookings/$first"
+expect_response "$before_booking"
+use_session ivan
 check 200 GET '/bookings?status=%D0%90%D0%BA%D1%82%D0%B8%D0%B2%D0%BD%D0%BE'
+expect_response "[$before_booking]"
 check 200 GET "/bookings?computer_id=$standard"
+expect_response "[$before_booking]"
 check 200 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Ivan Petrov","hours":5}'
-check_booking "$first" "$standard" 500 0
+check_booking "$first" "$standard" 500 0 "$ivan"
 check 400 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Other","hours":7}'
 check 200 GET "/bookings/$first"
-check_booking "$first" "$standard" 500 0
+check_booking "$first" "$standard" 500 0 "$ivan"
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Other","hours":1}'
+use_session admin
 check 400 PATCH "/computers/$standard" "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
 check 400 DELETE "/computers/$standard"
 check 400 GET '/bookings?computer_id=abc'
@@ -148,6 +272,7 @@ check 404 POST "/bookings/$missing_booking/complete"
 check 404 POST "/bookings/$missing_booking/cancel"
 
 # Перенос, повторный перенос, ошибки и связанные данные.
+use_session ivan
 check 405 GET "/bookings/$first/move"
 check 415 POST "/bookings/$first/move" -H 'Content-Type: text/plain' --data '{"computer_id":'"$spare"'}'
 check 400 POST "/bookings/0_$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
@@ -157,27 +282,33 @@ check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$ga
 check 404 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$missing_pc"'}'
 check 404 POST "/bookings/$missing_booking/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
-check_booking "$first" "$spare" 1000 1
+check_booking "$first" "$spare" 1000 1 "$ivan"
 check 200 GET "/bookings?include=computer&computer_id=$spare"
-check_booking "$first" "$spare" 1000 1
+check_booking "$first" "$spare" 1000 1 "$ivan"
 check 400 GET '/bookings?include=invalid'
+use_session petr
 check 400 POST "/bookings/$second/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
+use_session ivan
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
-check_booking "$first" "$standard" 500 2
+check_booking "$first" "$standard" 500 2 "$ivan"
 
 # Завершение, отмена, повторное бронирование и удаление.
 check 400 POST "/bookings/$first/complete" "${json[@]}" --data '{'
-check 415 POST "/bookings/$second/cancel" -H 'Content-Type: text/plain' --data 'text'
 check 200 POST "/bookings/$first/complete"
 check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 400 POST "/bookings/$first/complete"
 check 400 PATCH "/bookings/$first" "${json[@]}" --data '{"hours":1}'
-check 400 DELETE "/computers/$standard"
+end_session
+use_session petr
+check 415 POST "/bookings/$second/cancel" -H 'Content-Type: text/plain' --data 'text'
 check 200 POST "/bookings/$second/cancel"
 check 400 POST "/bookings/$second/cancel"
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Other","hours":1}'
 third=$(created_id)
 check 200 DELETE "/bookings/$third"
+end_session
+use_session admin
+check 400 DELETE "/computers/$standard"
 check 200 DELETE "/bookings/$first"
 check 200 DELETE "/bookings/$second"
 check 200 PATCH "/computers/$standard" "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
@@ -188,5 +319,23 @@ check 200 GET /computers
 check 200 GET /bookings
 check 405 GET "/bookings/$first/complete"
 check 404 GET /unknown
-check 200 POST /auth/logout
-check 401 GET /auth/me
+
+# Назначение владельца меняет данные навсегда, поэтому выполняется только по указанным ID.
+if [[ -n ${LEGACY_BOOKING_ID:-} ]]; then
+  path="/bookings/$LEGACY_BOOKING_ID"
+  check 200 GET "$path"
+  assigned=$("${py[@]}" -c '
+import json, sys
+booking = json.load(sys.stdin)
+if booking["needs_assignment"] is not True:
+    sys.exit("У брони уже есть владелец")
+booking.update(owner_id=int(sys.argv[1]), needs_assignment=False)
+sys.stdout.write(json.dumps(booking))
+' "$LEGACY_USER_ID" <<< "$response")
+  check 200 POST "$path/assign" "${json[@]}" --data '{"user_id":'"$LEGACY_USER_ID"'}'
+  expect_response "$assigned"
+  check 400 POST "$path/assign" "${json[@]}" --data '{"user_id":'"$LEGACY_USER_ID"'}'
+  check 200 GET "$path"
+  expect_response "$assigned"
+fi
+end_session

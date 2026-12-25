@@ -3,10 +3,22 @@ set -euo pipefail
 
 BASE_URL=${BASE_URL:-http://localhost:8000}
 
-# Запуск на тестовой базе: ADMIN_USERNAME=admin ADMIN_PASSWORD=... bash requests.sh
-# Каждый запуск регистрирует двух пользователей. Удаления аккаунтов в API нет.
-# Для разовой проверки назначения старой брони задайте оба ID явно:
-# LEGACY_BOOKING_ID — бронь после миграции, LEGACY_USER_ID — её настоящий владелец.
+# Из корня проекта в Bash с установленными uv, curl и Docker Compose
+#   docker compose up -d --wait db
+#   uv run --locked python manage.py test club.test_http.CurlTests
+# Django сам запустит сервер и удалит тестовую базу вместе с аккаунтами.
+#
+# Для ручной проверки на своей базе после запуска PostgreSQL
+#   uv run --locked python manage.py migrate
+#   uv run --locked python manage.py createsuperuser --username admin
+#   bash start.sh
+# В другом терминале Bash
+#   read -rsp 'Пароль администратора ' ADMIN_PASSWORD
+#   ADMIN_USERNAME=admin ADMIN_PASSWORD="$ADMIN_PASSWORD" bash requests.sh
+#   unset ADMIN_PASSWORD
+# При ручном запуске в базе останутся два тестовых пользователя.
+# Только для разового назначения старой брони укажите LEGACY_BOOKING_ID
+# и LEGACY_USER_ID. Назначение владельца сохранится в базе.
 if [[ -n ${LEGACY_BOOKING_ID:-} || -n ${LEGACY_USER_ID:-} ]]; then
   if [[ ! ${LEGACY_BOOKING_ID:-} =~ ^[1-9][0-9]*$ || ! ${LEGACY_USER_ID:-} =~ ^[1-9][0-9]*$ ]]; then
     echo "Укажите два положительных числа в LEGACY_BOOKING_ID и LEGACY_USER_ID" >&2
@@ -138,6 +150,7 @@ for field, value in expected.items():
 
 # Гость, вход администратора и проверка CSRF.
 use_session admin
+check 400 GET '/auth/csrf?wrong=1'
 check 401 GET /computers
 check 401 GET /bookings
 check 401 POST /bookings
@@ -149,11 +162,20 @@ print(json.dumps({"username": os.environ["ADMIN_USERNAME"], "password": os.envir
 sign_in "$credentials" admin
 unset credentials
 csrf='' check 403 POST /auth/logout
+check 400 POST '/auth/logout?wrong=1'
+check 400 GET '/auth/me?wrong=1'
 check 200 GET /auth/me
 
 # Компьютеры: создание, чтение, фильтры, изменение и ошибки.
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
 standard=$(created_id)
+original_pc=$response
+check 400 DELETE "/computers/$standard" "${json[@]}" --data '{'
+check 400 DELETE "/computers/$standard?wrong=1"
+check 400 PATCH "/computers/$standard" "${json[@]}" --data '{"name":"X","name":"Y"}'
+check 400 GET "/computers/$standard?type=unknown"
+check 200 GET "/computers/$standard"
+expect_response "$original_pc"
 check 400 DELETE "/computers/0_$standard"
 check 400 GET '/bookings?computer_id=1_0'
 check 415 POST /computers -H 'Content-Type: text/plain' --data '{"name":"Wrong","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
@@ -206,6 +228,18 @@ check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"cust
 first=$(created_id)
 check_booking "$first" "$standard" 300 0 "$ivan"
 before_booking=$response
+check 400 DELETE "/bookings/$first" "${json[@]}" --data '{'
+check 415 DELETE "/bookings/$first" -H 'Content-Type: text/plain' --data 'text'
+check 400 DELETE "/bookings/$first?unknown=1"
+check 400 PATCH "/bookings/$first" "${json[@]}" --data '{"hours":0,"hours":5}'
+check 400 PATCH "/bookings/$first?wrong=1" "${json[@]}" --data '{"hours":5}'
+check 400 POST "/bookings/$first/cancel?wrong=1"
+check 400 POST "/bookings/$first/complete?wrong=1"
+check 400 POST "/bookings/$first/move?wrong=1" "${json[@]}" --data '{"computer_id":'"$spare"'}'
+check 400 GET "/bookings/$first?include=computer"
+check 400 GET '/bookings?include=computer&include=computer'
+check 200 GET "/bookings/$first"
+expect_response "$before_booking"
 check 200 GET "/computers/$standard"
 busy_pc=$response
 check 200 GET "/computers/$spare"

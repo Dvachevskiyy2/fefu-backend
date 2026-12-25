@@ -1,12 +1,13 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 if not os.environ.get("DJANGO_SETTINGS_MODULE"):
     raise unittest.SkipTest("Тесты с PostgreSQL запускаются через python manage.py test")
 
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase
@@ -73,18 +74,58 @@ class ApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["name"], "new")
 
-    def test_cancel_and_complete_only_accept_empty_body(self):
+    def test_delete_cancel_and_complete_only_accept_empty_body(self):
         before = self.state()
-        for action in ("cancel", "complete"):
+        for method, path in (
+            ("DELETE", "/computers/10"),
+            ("DELETE", "/bookings/10"),
+            ("POST", "/bookings/10/cancel"),
+            ("POST", "/bookings/10/complete"),
+        ):
             for body, media, code in (
                 (b"{", "application/json", 400),
                 (b"{}", "application/json", 400),
                 (b"text", "text/plain", 415),
             ):
-                with self.subTest(action=action, body=body):
-                    response = self.client.post(f"/bookings/10/{action}", body, content_type=media)
+                with self.subTest(path=path, body=body):
+                    response = self.client.generic(method, path, body, content_type=media)
                     self.assertEqual(response.status_code, code)
+                    self.assertIn("error", response.json())
                     self.assertEqual(self.state(), before)
+
+    def test_unsupported_query_parameters_leave_resources_unchanged(self):
+        before = self.state()
+        for method, path, body in (
+            ("GET", "/computers/10?type=unknown", b""),
+            ("GET", "/bookings/10?include=computer", b""),
+            ("GET", "/bookings?include=computer&include=computer", b""),
+            ("POST", "/bookings?owner_id=1", b'{"computer_id":10,"customer_name":"Ivan","hours":1}'),
+            ("POST", "/bookings/10/cancel?wrong=1", b""),
+            ("POST", "/bookings/10/complete?status=other", b""),
+            ("POST", "/bookings/10/move?wrong=1", b'{"computer_id":10}'),
+            ("PATCH", "/bookings/10?wrong=1", b'{"hours":5}'),
+            ("DELETE", "/bookings/10?unknown=1", b""),
+            ("DELETE", "/computers/10?unknown=1", b""),
+        ):
+            with self.subTest(method=method, path=path):
+                result = self.client.generic(method, path, body, content_type="application/json")
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("error", result.json())
+                self.assertEqual(self.state(), before)
+
+    def test_duplicate_json_fields_are_rejected_before_update(self):
+        before = self.state()
+        for path, body in (
+            ("/bookings/10", b'{"hours":0,"hours":5}'),
+            ("/bookings/10", b'{"hours":3,"hours":3}'),
+            ("/bookings/10", br'{"hours":1,"h\u006furs":5}'),
+            ("/computers/10", b'{"name":"PC","name":"Other"}'),
+        ):
+            with self.subTest(body=body):
+                result = self.client.patch(path, body, content_type="application/json")
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("error", result.json())
+                self.assertEqual(self.state(), before)
 
     def test_owner_comes_from_session_only(self):
         data = {"computer_id": self.free.pk, "customer_name": "Иван", "hours": 1}
@@ -169,6 +210,18 @@ class BookingDatabaseTests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.client.get(path).json(), saved)
+
+    def test_cancel_rolls_back_if_computer_cannot_be_released(self):
+        path = f"/bookings/{self.booking.id}/cancel"
+        with patch.object(ComputerRepository, "save", side_effect=OperationalError):
+            response = self.client.post(path, b"", content_type="application/json")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"error": "База данных временно недоступна"})
+        self.assertEqual(self.service.get_booking(self.booking.id), self.booking)
+        self.assertEqual(self.service.get_computer(self.source.id).status, "Занят")
+
+        self.assertEqual(self.client.post(path, b"", content_type="application/json").status_code, 200)
+        self.assertEqual(self.service.get_computer(self.source.id).status, "Доступен")
 
     def test_move_rolls_back_after_last_write(self):
         class FailingRepository(BookingRepository):

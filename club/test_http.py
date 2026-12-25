@@ -1,9 +1,14 @@
 import json
 import os
+import secrets
+import shutil
 import socket
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPResponse
+from pathlib import Path
 from threading import Barrier
 
 if not os.environ.get("DJANGO_SETTINGS_MODULE"):
@@ -11,6 +16,7 @@ if not os.environ.get("DJANGO_SETTINGS_MODULE"):
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.sessions.models import Session
 from django.core.servers.basehttp import ThreadedWSGIServer
 from django.db import transaction
 from django.test import Client, LiveServerTestCase, override_settings
@@ -27,6 +33,57 @@ class ClubServer(TimeoutWSGIServer, ThreadedWSGIServer):
 
 class ClubServerThread(LiveServerThread):
     server_class = ClubServer
+
+
+@override_settings(STATIC_URL="/static/", MEDIA_URL="/media/")
+class CurlTests(LiveServerTestCase):
+    host = "127.0.0.1"
+    server_thread_class = ClubServerThread
+
+    def test_requests_script(self):
+        bash = shutil.which("bash")
+        git = shutil.which("git")
+        if os.name == "nt" and git:
+            # В Windows используем Git Bash, чтобы не зависеть от WSL.
+            git_bash = Path(git).parents[1] / "bin" / "bash.exe"
+            if git_bash.exists():
+                bash = str(git_bash)
+        if not bash or not shutil.which("curl"):
+            self.skipTest("Для requests.sh нужны Bash и curl")
+
+        users = get_user_model().objects
+        password = secrets.token_urlsafe(24)
+        admin = users.create_superuser(username="admin", password=password)
+        legacy = users.create_user(username="legacy", is_active=False)
+        owner = users.create_user(username="owner")
+        pc = ComputerRecord.objects.create(name="PC-old", type="Стандарт", status="Занят")
+        booking = BookingRecord.objects.create(
+            computer=pc, owner=legacy, needs_assignment=True, customer_name="Иван",
+            hours=2, total_price=200, transfer_count=3,
+        )
+        result = subprocess.run(
+            [bash, "--noprofile", "--norc", "requests.sh"],
+            cwd=Path(__file__).resolve().parent.parent,
+            env={
+                **os.environ,
+                "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                "BASE_URL": self.live_server_url,
+                "ADMIN_USERNAME": admin.username,
+                "ADMIN_PASSWORD": password,
+                "LEGACY_BOOKING_ID": str(booking.pk),
+                "LEGACY_USER_ID": str(owner.pk),
+            },
+            capture_output=True, encoding="utf-8", errors="replace", timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-500:] + result.stderr[-500:])
+        self.assertNotIn(password, result.stdout + result.stderr)
+        self.assertFalse(Session.objects.exists())
+        self.assertEqual(ComputerRecord.objects.get().pk, pc.pk)
+        pc.refresh_from_db()
+        self.assertEqual(pc.status, "Занят")
+        saved = BookingRecord.objects.get()
+        self.assertEqual((saved.pk, saved.owner_id, saved.needs_assignment), (booking.pk, owner.pk, False))
+        self.assertEqual((saved.status, saved.transfer_count), ("Активно", 3))
 
 
 @override_settings(STATIC_URL="/static/", MEDIA_URL="/media/")

@@ -6,8 +6,10 @@ from threading import Barrier
 if not os.environ.get("DJANGO_SETTINGS_MODULE"):
     raise unittest.SkipTest("Тесты авторизации запускаются через python manage.py test")
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import connections
+from django.contrib.sessions.models import Session
+from django.db import DatabaseError, InterfaceError, OperationalError, connection, connections
 from django.test import Client, TestCase, TransactionTestCase
 
 from .models import ComputerRecord
@@ -37,7 +39,10 @@ class AuthTests(TestCase):
         self.assertNotEqual(user.password, self.data["password"])
         self.assertTrue(user.check_password(self.data["password"]))
         self.assertEqual(self.client.get("/auth/me").status_code, 401)
-        self.assertEqual(post(self.client, "/auth/login", self.data).json(), expected)
+        login = post(self.client, "/auth/login", self.data)
+        self.assertEqual(login.json(), expected)
+        self.assertEqual(bool(login.cookies["sessionid"]["secure"]), settings.SESSION_COOKIE_SECURE)
+        self.assertEqual(bool(login.cookies["csrftoken"]["secure"]), settings.CSRF_COOKIE_SECURE)
         self.assertEqual(self.client.get("/auth/me").json(), expected)
         self.assertEqual(self.client.get("/computers").status_code, 200)
 
@@ -84,6 +89,21 @@ class AuthTests(TestCase):
                 self.assertEqual(response.status_code, 400)
         self.assertFalse(User.objects.exists())
 
+    def test_invalid_auth_requests_do_not_change_accounts_or_sessions(self):
+        duplicate = b'{"username":"one","username":"two","password":"Keyboard!418"}'
+        self.assertEqual(post(self.client, "/auth/register", duplicate).status_code, 400)
+        self.assertEqual(post(self.client, "/auth/register?role=admin", self.data).status_code, 400)
+        self.assertFalse(User.objects.exists())
+
+        user = User.objects.create_user(**self.data)
+        self.assertEqual(post(self.client, "/auth/login?wrong=1", self.data).status_code, 400)
+        self.assertFalse(Session.objects.exists())
+        self.assertEqual(post(self.client, "/auth/login", self.data).status_code, 200)
+        for path in ("/auth/me?wrong=1", "/auth/csrf?wrong=1"):
+            self.assertEqual(self.client.get(path).status_code, 400)
+        self.assertEqual(post(self.client, "/auth/logout?wrong=1").status_code, 400)
+        self.assertEqual(self.client.get("/auth/me").json()["id"], user.pk)
+
     def test_csrf_required_for_registration_and_after_login(self):
         result = self.client.post("/auth/register", self.data, content_type="application/json")
         self.assertEqual(result.status_code, 403)
@@ -104,6 +124,69 @@ class AuthTests(TestCase):
         admin.save(update_fields=["is_active"])
         self.assertEqual(self.client.get("/auth/me").status_code, 401)
         self.assertEqual(post(self.client, "/auth/login", self.data).status_code, 401)
+
+
+class DatabaseErrorTests(TransactionTestCase):
+    def setUp(self):
+        self.data = {"username": "player", "password": "Keyboard!418"}
+        self.user = User.objects.create_user(**self.data)
+
+    def fail_query(self, fragment, error):
+        def execute_query(execute, sql, params, many, context):
+            if fragment in sql:
+                raise error("Ошибка тестовой базы")
+            return execute(sql, params, many, context)
+
+        return connection.execute_wrapper(execute_query)
+
+    def assert_unavailable(self, response):
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"error": "База данных временно недоступна"})
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response["X-Frame-Options"], "DENY")
+
+    def test_failed_reads_return_json_and_preserve_session(self):
+        self.client.force_login(self.user)
+        for table in ("django_session", "auth_user", "bookings"):
+            for error in (OperationalError, InterfaceError):
+                with self.subTest(table=table, error=error):
+                    with self.fail_query(f'FROM "{table}"', error):
+                        self.assert_unavailable(self.client.get("/bookings"))
+                    self.assertEqual(self.client.get("/auth/me").json()["id"], self.user.pk)
+
+    def test_login_rolls_back_session_and_last_login_on_database_error(self):
+        for query in (
+            'FROM "auth_user"', 'INSERT INTO "django_session"',
+            'UPDATE "auth_user"', 'UPDATE "django_session"',
+        ):
+            with self.subTest(query=query):
+                with self.fail_query(query, OperationalError):
+                    self.assert_unavailable(post(self.client, "/auth/login", self.data))
+                self.user.refresh_from_db()
+                self.assertIsNone(self.user.last_login)
+                self.assertFalse(Session.objects.exists())
+                self.assertEqual(self.client.get("/auth/me").status_code, 401)
+        self.assertEqual(post(self.client, "/auth/login", self.data).status_code, 200)
+        self.user.refresh_from_db()
+        self.assertIsNotNone(self.user.last_login)
+        self.assertEqual(Session.objects.count(), 1)
+
+    def test_interrupted_session_is_not_a_connection_failure(self):
+        # Django выбрасывает DatabaseError, если сессия уже удалена при обновлении.
+        with self.fail_query('UPDATE "django_session"', DatabaseError):
+            result = post(self.client, "/auth/login", self.data)
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("error", result.json())
+        self.assertFalse(Session.objects.exists())
+
+    def test_unexpected_error_returns_json_without_internal_details(self):
+        self.client.force_login(self.user)
+        self.client.raise_request_exception = False
+        with self.fail_query('FROM "bookings"', RuntimeError):
+            result = self.client.get("/bookings")
+        self.assertEqual(result.status_code, 500)
+        self.assertEqual(result.json(), {"error": "Внутренняя ошибка сервера"})
+        self.assertEqual(self.client.get("/bookings").status_code, 200)
 
 
 class RegistrationRaceTests(TransactionTestCase):

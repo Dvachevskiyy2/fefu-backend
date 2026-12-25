@@ -62,6 +62,18 @@ def reject_json_constant(value):
     raise ValueError(f"Недопустимое значение JSON: {value}")
 
 
+def unique_json_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Повторяющиеся поля JSON")
+    return data
+
+
+def require_no_query(request):
+    if request.GET:
+        raise RequestError(400, "Для этого запроса параметры URL не поддерживаются")
+
+
 def get_body_size(request):
     if request.headers.get("Transfer-Encoding") is not None:
         raise RequestError(400, "Transfer-Encoding не поддерживается")
@@ -85,6 +97,7 @@ def require_json_type(request):
 
 
 def require_empty_body(request):
+    require_no_query(request)
     if get_body_size(request):
         require_json_type(request)
         raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
@@ -106,7 +119,11 @@ def read_json(request):
     if len(body) != body_size:
         raise RequestError(400, "Тело запроса получено не полностью")
     try:
-        data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+        data = json.loads(
+            body.decode("utf-8"),
+            parse_constant=reject_json_constant,
+            object_pairs_hook=unique_json_object,
+        )
     except (ValueError, RecursionError):
         raise RequestError(400, "Некорректный JSON")
     if not isinstance(data, dict):
@@ -115,6 +132,7 @@ def read_json(request):
 
 
 def read_fields(request, fields):
+    require_no_query(request)
     data = read_json(request)
     unknown = data.keys() - fields
     if unknown:
@@ -190,6 +208,7 @@ class GameClubViews:
         service = self.service_for(request.user)
         computer_id = parse_id(item_id)
         if request.method == "GET":
+            require_no_query(request)
             return self.respond(service.get_computer, computer_id)
         if request.method == "PATCH":
             data = read_fields(request, {"name", "type"})
@@ -197,6 +216,7 @@ class GameClubViews:
                 service.update_computer, computer_id, data.get("name"), data.get("type")
             )
         if request.method == "DELETE":
+            require_empty_body(request)
             return self.respond(service.delete_computer, computer_id, message="Компьютер удален")
         return method_not_allowed("GET", "PATCH", "DELETE")
 
@@ -233,6 +253,7 @@ class GameClubViews:
         service = self.service_for(request.user)
         booking_id = parse_id(item_id)
         if request.method == "GET":
+            require_no_query(request)
             return self.respond(service.get_booking, booking_id)
         if request.method == "PATCH":
             data = read_fields(request, {"customer_name", "hours"})
@@ -240,6 +261,7 @@ class GameClubViews:
                 service.update_booking, booking_id, data.get("customer_name"), data.get("hours")
             )
         if request.method == "DELETE":
+            require_empty_body(request)
             return self.respond(service.delete_booking, booking_id, message="Бронирование удалено")
         return method_not_allowed("GET", "PATCH", "DELETE")
 

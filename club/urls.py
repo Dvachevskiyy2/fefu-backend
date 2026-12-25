@@ -18,7 +18,7 @@ api = views.GameClubViews(service_for)
 urlpatterns = [
     path("auth/csrf", auth_views.csrf),
     path("auth/register", auth_views.register),
-    path("auth/login", auth_views.login),
+    path("auth/login", auth_views.login, name="login"),
     path("auth/logout", auth_views.logout),
     path("auth/me", auth_views.me),
     path("computers", api.computers),
@@ -33,3 +33,4 @@ urlpatterns = [
 
 handler400 = views.bad_request
 handler404 = views.route_not_found
+handler500 = views.server_error

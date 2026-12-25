@@ -31,12 +31,17 @@ INSTALLED_APPS = [
     "club",
 ]
 MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django.middleware.common.CommonMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    "club.middleware.ApiSessionMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "club.auth_views.ApiLoginRequiredMiddleware",
+    "club.middleware.ApiLoginRequiredMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
 ]
+# Для локального запуска по HTTP флаг не нужен.
+SESSION_COOKIE_SECURE = os.getenv("DJANGO_HTTPS") == "1"
+CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 CSRF_FAILURE_VIEW = "club.auth_views.csrf_failure"
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

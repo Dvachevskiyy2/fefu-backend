@@ -3,7 +3,7 @@ import re
 from functools import wraps
 
 from django.conf import settings
-from django.db import IntegrityError, OperationalError
+from django.db import IntegrityError, InterfaceError, OperationalError
 from django.http import JsonResponse, UnreadablePostError
 
 from models import Booking, Computer, ValidationError
@@ -14,6 +14,10 @@ class RequestError(ValueError):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+def database_unavailable():
+    return JsonResponse({"error": "База данных временно недоступна"}, status=503)
 
 
 def endpoint(view):
@@ -31,8 +35,8 @@ def endpoint(view):
             return JsonResponse({"error": str(error)}, status=400)
         except IntegrityError:
             return JsonResponse({"error": "Изменение нарушает целостность данных"}, status=409)
-        except OperationalError:
-            return JsonResponse({"error": "База данных временно недоступна"}, status=503)
+        except (OperationalError, InterfaceError):
+            return database_unavailable()
 
     return wrapped
 
@@ -300,3 +304,7 @@ def bad_request(request, exception):
 
 def route_not_found(request, exception):
     return JsonResponse({"error": "Маршрут не найден"}, status=404)
+
+
+def server_error(request):
+    return JsonResponse({"error": "Внутренняя ошибка сервера"}, status=500)

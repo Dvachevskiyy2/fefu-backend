@@ -1,6 +1,5 @@
 from django.contrib import auth
 from django.contrib.auth.decorators import login_not_required
-from django.contrib.auth.middleware import LoginRequiredMiddleware
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -13,11 +12,6 @@ from .views import (
 )
 
 User = auth.get_user_model()
-
-
-class ApiLoginRequiredMiddleware(LoginRequiredMiddleware):
-    def handle_no_permission(self, request, view_func):
-        return JsonResponse({"error": "Требуется вход в систему"}, status=401)
 
 
 def csrf_failure(request, reason=""):

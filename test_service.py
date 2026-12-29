@@ -10,9 +10,9 @@ from service import ForbiddenError, GameClubService, NotFoundError
 class GameClubServiceTests(unittest.TestCase):
     def setUp(self):
         computers = InMemoryComputerRepository(Computer)
-        bookings = InMemoryBookingRepository(Booking, computers)
+        self.bookings = InMemoryBookingRepository(Booking, computers)
         self.actor = Actor(1, is_admin=True)
-        self.service = GameClubService(computers, bookings, nullcontext, self.actor)
+        self.service = GameClubService(computers, self.bookings, nullcontext, self.actor)
 
     def computer(self, computer_type="Стандарт"):
         return self.service.create_computer("PC-1", computer_type)
@@ -124,6 +124,7 @@ class GameClubServiceTests(unittest.TestCase):
                 self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
 
                 booking = self.service.create_booking(computer.id, "Иван", limit)
+                self.assertEqual(booking.customer_name, "Иван")
                 self.assertEqual(booking.total_price, limit * price)
                 self.assertEqual(booking.status, "Активно")
                 self.assertEqual(self.service.get_computer(computer.id).status, "Занят")
@@ -183,6 +184,22 @@ class GameClubServiceTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.service.update_booking(booking.id, "Пётр", 13)
         self.assertEqual(self.service.get_booking(booking.id), booking)
+
+    def test_unknown_tariff_preserves_price_until_move(self):
+        computer = self.computer()
+        target = self.computer("Игровой")
+        booking = self.service.create_booking(computer.id, "Иван", 2)
+        old = replace(booking, tariff=Tariff("Архивный", None, None), total_price=300)
+        self.bookings.save(old)
+        for hours in (3, 2.0, True):
+            with self.subTest(hours=hours), self.assertRaises(ValidationError):
+                self.service.update_booking(old.id, "Пётр", hours)
+        self.assertEqual(self.service.get_booking(old.id), old)
+        renamed = self.service.update_booking(old.id, "Иван Петров", 2)
+        self.assertEqual(renamed, replace(old, customer_name="Иван Петров"))
+        moved = self.service.move_booking(old.id, target.id)
+        self.assertEqual((moved.tariff, moved.total_price), (target.tariff, 400))
+        self.assertEqual(self.service.update_booking(old.id, hours=3).total_price, 600)
 
     def test_finished_bookings_keep_their_tariff(self):
         for finish in (self.service.complete_booking, self.service.cancel_booking):

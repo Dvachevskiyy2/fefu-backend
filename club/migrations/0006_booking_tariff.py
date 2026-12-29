@@ -1,16 +1,16 @@
 from django.db import migrations, models
-from django.db.models import F
+from django.db.models.functions import Cast
 
 
 def restore_tariffs(apps, schema_editor):
     bookings = apps.get_model("club", "BookingRecord").objects.using(schema_editor.connection.alias)
     # Тип компьютера мог измениться после завершения брони.
     for kind, price, limit in (("Стандарт", 100, 6), ("Игровой", 200, 12)):
-        bookings.filter(total_price=F("hours") * price).update(
+        bookings.filter(hours__lte=limit, total_price=Cast("hours", models.BigIntegerField()) * price).update(
             tariff_type=kind, hourly_price=price, max_hours=limit
         )
-    if bookings.filter(tariff_type__isnull=True).exists():
-        raise ValueError("Не удалось определить тариф по стоимости и длительности бронирования")
+    # В схеме 0006 все три поля обязательны. В 0007 неизвестные значения станут NULL.
+    bookings.filter(tariff_type__isnull=True).update(tariff_type="Архивный", hourly_price=0, max_hours=0)
 
 
 class Migration(migrations.Migration):

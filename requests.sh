@@ -133,7 +133,7 @@ check_booking() {
 import json, sys
 
 booking = json.load(sys.stdin)
-booking_id, computer_id, price, transfers, owner_id = map(int, sys.argv[1:])
+booking_id, computer_id, price, transfers, owner_id = map(int, sys.argv[1:6])
 if isinstance(booking, list):
     if len(booking) != 1:
         sys.exit("Ожидалась только своя бронь")
@@ -141,7 +141,8 @@ if isinstance(booking, list):
     if booking["computer"]["id"] != computer_id:
         sys.exit("Неверная связь с компьютером")
 expected = dict(id=booking_id, computer_id=computer_id, total_price=price,
-                transfer_count=transfers, owner_id=owner_id, needs_assignment=False)
+                transfer_count=transfers, owner_id=owner_id, needs_assignment=False,
+                customer_name=sys.argv[6])
 for field, value in expected.items():
     if booking[field] != value:
         sys.exit(f"Неверное поле {field}, ожидалось {value}, получено {booking[field]}")
@@ -150,6 +151,7 @@ for field, value in expected.items():
 
 # Гость, вход администратора и проверка CSRF.
 use_session admin
+check 400 GET /auth/csrf "${json[@]}" --data '{}'
 check 400 GET '/auth/csrf?wrong=1'
 check 401 GET /computers
 check 401 GET /bookings
@@ -226,7 +228,7 @@ check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"cust
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":7}'
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Ivan","hours":3}'
 first=$(created_id)
-check_booking "$first" "$standard" 300 0 "$ivan"
+check_booking "$first" "$standard" 300 0 "$ivan" "Ivan"
 before_booking=$response
 check 400 DELETE "/bookings/$first" "${json[@]}" --data '{'
 check 415 DELETE "/bookings/$first" -H 'Content-Type: text/plain' --data 'text'
@@ -250,12 +252,12 @@ register_player petr
 petr=$(created_id)
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Petr","hours":7}'
 second=$(created_id)
-check_booking "$second" "$gaming" 1400 0 "$petr"
+check_booking "$second" "$gaming" 1400 0 "$petr" "Petr"
 own_booking=$response
 check 200 GET /bookings
 expect_response "[$own_booking]"
 check 200 GET '/bookings?include=computer'
-check_booking "$second" "$gaming" 1400 0 "$petr"
+check_booking "$second" "$gaming" 1400 0 "$petr" "Petr"
 check 200 GET "/bookings?computer_id=$standard&include=computer"
 expect_response '[]'
 check 400 GET "/bookings?owner_id=$ivan"
@@ -287,6 +289,8 @@ check 200 GET "/computers/$gaming"
 expect_response "$renamed"
 check 200 GET "/bookings/$second"
 expect_response "$own_booking"
+check 400 GET "/bookings?include=computer" "${json[@]}" --data '{"hours":2}'
+check 415 GET "/computers/$gaming" -H 'Content-Type: text/plain' --data 'name'
 check 400 POST "/bookings/$first/assign" "${json[@]}" --data '{"user_id":'"$petr"'}'
 check 404 POST "/bookings/$missing_booking/assign" "${json[@]}" --data '{"user_id":'"$ivan"'}'
 check 200 GET "/bookings/$first"
@@ -297,10 +301,10 @@ expect_response "[$before_booking]"
 check 200 GET "/bookings?computer_id=$standard"
 expect_response "[$before_booking]"
 check 200 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Ivan Petrov","hours":5}'
-check_booking "$first" "$standard" 500 0 "$ivan"
+check_booking "$first" "$standard" 500 0 "$ivan" "Ivan Petrov"
 check 400 PATCH "/bookings/$first" "${json[@]}" --data '{"customer_name":"Other","hours":7}'
 check 200 GET "/bookings/$first"
-check_booking "$first" "$standard" 500 0 "$ivan"
+check_booking "$first" "$standard" 500 0 "$ivan" "Ivan Petrov"
 check 400 POST /bookings "${json[@]}" --data '{"computer_id":'"$standard"',"customer_name":"Other","hours":1}'
 use_session admin
 check 400 PATCH "/computers/$standard" "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
@@ -324,15 +328,15 @@ check 400 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$ga
 check 404 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$missing_pc"'}'
 check 404 POST "/bookings/$missing_booking/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$spare"'}'
-check_booking "$first" "$spare" 1000 1 "$ivan"
+check_booking "$first" "$spare" 1000 1 "$ivan" "Ivan Petrov"
 check 200 GET "/bookings?include=computer&computer_id=$spare"
-check_booking "$first" "$spare" 1000 1 "$ivan"
+check_booking "$first" "$spare" 1000 1 "$ivan" "Ivan Petrov"
 check 400 GET '/bookings?include=invalid'
 use_session petr
 check 400 POST "/bookings/$second/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
 use_session ivan
 check 200 POST "/bookings/$first/move" "${json[@]}" --data '{"computer_id":'"$standard"'}'
-check_booking "$first" "$standard" 500 2 "$ivan"
+check_booking "$first" "$standard" 500 2 "$ivan" "Ivan Petrov"
 
 # Завершение, отмена, повторное бронирование и удаление.
 check 400 POST "/bookings/$first/complete" "${json[@]}" --data '{'

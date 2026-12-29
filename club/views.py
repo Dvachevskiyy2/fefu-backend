@@ -100,8 +100,9 @@ def require_json_type(request):
         raise RequestError(415, "Ожидается Content-Type: application/json")
 
 
-def require_empty_body(request):
-    require_no_query(request)
+def require_empty_body(request, *, allow_query=False):
+    if not allow_query:
+        require_no_query(request)
     if get_body_size(request):
         require_json_type(request)
         raise RequestError(400, "Для этого действия тело запроса должно быть пустым")
@@ -153,6 +154,7 @@ def read_fields(request, fields):
 
 
 def read_filters(request, allowed):
+    require_empty_body(request, allow_query=True)
     params = request.GET
     if params.keys() - allowed or any(len(values) != 1 for _, values in params.lists()):
         raise RequestError(400, "Некорректные параметры фильтрации")
@@ -217,7 +219,7 @@ class GameClubViews:
         service = self.service_for(request.user)
         computer_id = parse_id(item_id)
         if request.method == "GET":
-            require_no_query(request)
+            require_empty_body(request)
             return self.respond(service.get_computer, computer_id)
         if request.method == "PATCH":
             data = read_fields(request, {"name", "type"})
@@ -262,7 +264,7 @@ class GameClubViews:
         service = self.service_for(request.user)
         booking_id = parse_id(item_id)
         if request.method == "GET":
-            require_no_query(request)
+            require_empty_body(request)
             return self.respond(service.get_booking, booking_id)
         if request.method == "PATCH":
             data = read_fields(request, {"customer_name", "hours"})

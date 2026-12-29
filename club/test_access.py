@@ -63,6 +63,22 @@ class AccessApiTests(TestCase):
         self.request("PATCH", path, {"name": "Wrong", "type": "Стандарт"}, 400)
         self.assertEqual(self.state(), before)
 
+    def test_booking_keeps_customer_name_after_each_update(self):
+        data = {"computer_id": self.free.id, "customer_name": "Иван", "hours": 2}
+        booking = self.request("POST", "/bookings", data, 201)
+        path = f"/bookings/{booking['id']}"
+        self.assertEqual(booking["customer_name"], "Иван")
+        self.assertEqual(self.request("GET", path), booking)
+
+        renamed = self.request("PATCH", path, {"customer_name": "Иван Петров"})
+        self.assertEqual(renamed, {**booking, "customer_name": "Иван Петров"})
+        self.assertEqual(self.request("GET", path), renamed)
+
+        extended = self.request("PATCH", path, {"hours": 4})
+        self.assertEqual(extended, {**renamed, "hours": 4, "total_price": 800})
+        self.assertEqual(self.request("GET", path), extended)
+        self.assertEqual(BookingRecord.objects.get(pk=booking["id"]).customer_name, "Иван Петров")
+
     def test_user_can_manage_own_booking(self):
         self.assertEqual(self.request("GET", f"/computers/{self.free.id}")["status"], "Доступен")
         data = {"computer_id": self.free.id, "customer_name": "Иван", "hours": 1}

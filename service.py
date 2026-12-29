@@ -40,6 +40,8 @@ def validate_id(item_id):
 def validate_hours(hours, tariff):
     if type(hours) is not int or hours <= 0:
         raise ValidationError("Количество часов должно быть положительным целым числом")
+    if tariff.max_hours is None or tariff.hourly_price is None:
+        raise ValidationError("Нельзя изменить длительность бронирования с неизвестным тарифом")
     if hours > tariff.max_hours:
         raise ValidationError(f"Для типа «{tariff.type}» максимум {tariff.max_hours} ч.")
 
@@ -211,7 +213,7 @@ class GameClubService:
         if customer_name is not None:
             validate_name(customer_name, "Имя пользователя")
             booking = replace(booking, customer_name=customer_name)
-        if hours is not None:
+        if hours is not None and (type(hours) is not int or hours != booking.hours):
             validate_hours(hours, booking.tariff)
             booking = replace(booking, hours=hours, total_price=hours * booking.tariff.hourly_price)
 

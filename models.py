@@ -4,8 +4,8 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class Tariff:
     type: str
-    hourly_price: int
-    max_hours: int
+    hourly_price: int | None
+    max_hours: int | None
 
 
 COMPUTER_TYPES = {

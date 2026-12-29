@@ -75,9 +75,15 @@ class ApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["name"], "new")
 
-    def test_delete_cancel_and_complete_only_accept_empty_body(self):
+    def test_requests_that_require_an_empty_body(self):
         before = self.state()
         for method, path in (
+            ("GET", "/auth/csrf"),
+            ("GET", "/auth/me"),
+            ("GET", "/computers"),
+            ("GET", "/computers/10"),
+            ("GET", "/bookings?include=computer"),
+            ("GET", "/bookings/10"),
             ("DELETE", "/computers/10"),
             ("DELETE", "/bookings/10"),
             ("POST", "/bookings/10/cancel"),
@@ -295,6 +301,28 @@ class BookingDatabaseTests(TransactionTestCase):
             BookingRecord.objects.filter(pk=self.booking.id).update(computer_id=-1)
         self.assertEqual(BookingRecord.objects.get(pk=self.booking.id).computer_id, self.source.id)
 
+    def test_database_rejects_invalid_tariff_and_price(self):
+        booking = BookingRecord.objects.filter(pk=self.booking.id)
+        before = booking.values().get()
+        for changes in (
+            {"hours": 7, "total_price": 700},
+            {"total_price": 1},
+            {"hourly_price": 0, "total_price": 0},
+            {"hourly_price": 150, "total_price": 450},
+            {"max_hours": 0},
+            {"max_hours": 12},
+            {"tariff_type": "Другой"},
+            {"tariff_type": "Игровой"},
+            {"tariff_type": "Архивный"},
+            {"hourly_price": None},
+            {"max_hours": None},
+            {"hourly_price": None, "max_hours": None},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaises(IntegrityError):
+                    booking.update(**changes)
+                self.assertEqual(booking.values().get(), before)
+
     def test_database_rejects_second_active_booking(self):
         with self.assertRaises(IntegrityError):
             BookingRecord.objects.create(
@@ -343,6 +371,35 @@ class BookingDatabaseTests(TransactionTestCase):
 
 
 class BookingMigrationTests(TransactionTestCase):
+    def test_unknown_tariff_preserves_booking_and_its_owner(self):
+        executor = MigrationExecutor(connection)
+        previous = [("club", "0005_require_booking_owner")]
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(self.restore_schema, latest)
+        executor.migrate(previous)
+        apps = executor.loader.project_state(previous).apps
+        owner = get_user_model().objects.create_user(username="player")
+        pc = apps.get_model("club", "ComputerRecord").objects.create(
+            name="PC", type="Стандарт", status="Занят"
+        )
+        old = apps.get_model("club", "BookingRecord").objects.create(
+            computer=pc, owner_id=owner.pk, customer_name="Иван", hours=2, total_price=300, transfer_count=2
+        )
+        self.restore_schema(latest)
+        self.client.force_login(owner)
+        path = f"/bookings/{old.pk}"
+        booking = self.client.get(path).json()
+        self.assertEqual(booking["tariff"], {"type": "Архивный", "hourly_price": None, "max_hours": None})
+        self.assertEqual((booking["hours"], booking["total_price"]), (2, 300))
+        self.assertEqual((booking["owner_id"], booking["transfer_count"]), (owner.pk, 2))
+        response = self.client.patch(path, {"hours": 3, "customer_name": "Пётр"}, content_type="application/json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get(path).json(), booking)
+        response = self.client.post(path + "/complete", b"", content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get(path).json(), {**booking, "status": "Завершено"})
+        self.assertEqual(ComputerRecord.objects.get(pk=pc.pk).status, "Доступен")
+
     def test_existing_booking_survives_upgrade(self):
         executor = MigrationExecutor(connection)
         initial = [("club", "0001_initial")]

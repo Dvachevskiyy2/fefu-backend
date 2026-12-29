@@ -8,7 +8,7 @@ from django.middleware.csrf import get_token
 from django.views.decorators.cache import never_cache
 
 from .views import (
-    RequestError, endpoint, method_not_allowed, read_fields, require_empty_body, require_no_query,
+    RequestError, endpoint, method_not_allowed, read_fields, require_empty_body,
 )
 
 User = auth.get_user_model()
@@ -53,7 +53,7 @@ def credentials(request):
 def csrf(request):
     if request.method != "GET":
         return method_not_allowed("GET")
-    require_no_query(request)
+    require_empty_body(request)
     return JsonResponse({"csrfToken": get_token(request)})
 
 
@@ -106,5 +106,5 @@ def logout(request):
 def me(request):
     if request.method != "GET":
         return method_not_allowed("GET")
-    require_no_query(request)
+    require_empty_body(request)
     return JsonResponse(user_data(request.user))

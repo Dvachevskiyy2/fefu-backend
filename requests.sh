@@ -277,6 +277,14 @@ check 200 GET "/computers/$standard"
 expect_response "$busy_pc"
 check 200 GET "/computers/$spare"
 expect_response "$free_pc"
+
+# Занятый компьютер можно переименовать, сохранив прежний тип.
+check 200 PATCH "/computers/$gaming" "${json[@]}" --data '{"name":"PC-2-new","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+expect_response '{"id":'"$gaming"',"name":"PC-2-new","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439","status":"\u0417\u0430\u043d\u044f\u0442","hourly_price":200,"max_hours":12}'
+renamed=$response
+check 400 PATCH "/computers/$gaming" "${json[@]}" --data '{"name":"Wrong","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 200 GET "/computers/$gaming"
+expect_response "$renamed"
 check 200 GET "/bookings/$second"
 expect_response "$own_booking"
 check 400 POST "/bookings/$first/assign" "${json[@]}" --data '{"user_id":'"$petr"'}'
@@ -340,8 +348,28 @@ check 400 POST "/bookings/$second/cancel"
 check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Other","hours":1}'
 third=$(created_id)
 check 200 DELETE "/bookings/$third"
+
+# Тариф завершённой брони сохраняется, даже если компьютер стал стандартным.
+check 201 POST /bookings "${json[@]}" --data '{"computer_id":'"$gaming"',"customer_name":"Petr","hours":12}'
+history=$(created_id)
+check 200 POST "/bookings/$history/complete"
+finished=$response
 end_session
 use_session admin
+check 200 PATCH "/computers/$gaming" "${json[@]}" --data '{"type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 200 GET "/bookings/$history"
+expect_response "$finished"
+check 200 GET "/bookings?computer_id=$gaming&include=computer&status=%D0%97%D0%B0%D0%B2%D0%B5%D1%80%D1%88%D0%B5%D0%BD%D0%BE"
+"${py[@]}" -c '
+import json, sys
+
+[booking] = json.load(sys.stdin)
+if booking["tariff"] != dict(type="Игровой", hourly_price=200, max_hours=12) or booking["total_price"] != 2400:
+    sys.exit("Изменился тариф завершённой брони")
+if booking["computer"]["type"] != "Стандарт":
+    sys.exit("Не обновился тип компьютера")
+' <<< "$response"
+check 200 DELETE "/bookings/$history"
 check 400 DELETE "/computers/$standard"
 check 200 DELETE "/bookings/$first"
 check 200 DELETE "/bookings/$second"

@@ -42,6 +42,27 @@ class AccessApiTests(TestCase):
         self.assertEqual(response.status_code, expected, response.content)
         return response.json()
 
+    def test_admin_can_rename_busy_gaming_computer_without_changing_type(self):
+        data = {"computer_id": self.free.id, "customer_name": "Иван", "hours": 12}
+        booking = self.request("POST", "/bookings", data, 201)
+        path = f"/computers/{self.free.id}"
+        patch = {"name": "PC-new", "type": "Игровой"}
+        before = self.state()
+        self.request("PATCH", path, patch, 403)
+        self.assertEqual(self.state(), before)
+
+        self.client.force_login(self.admin)
+        computer = self.request("GET", path)
+        self.assertEqual(computer["status"], "Занят")
+        renamed = self.request("PATCH", path, patch)
+        self.assertEqual(renamed, {**computer, "name": "PC-new"})
+        self.assertEqual(self.request("GET", path), renamed)
+        self.assertEqual(self.request("GET", f"/bookings/{booking['id']}"), booking)
+
+        before = self.state()
+        self.request("PATCH", path, {"name": "Wrong", "type": "Стандарт"}, 400)
+        self.assertEqual(self.state(), before)
+
     def test_user_can_manage_own_booking(self):
         self.assertEqual(self.request("GET", f"/computers/{self.free.id}")["status"], "Доступен")
         data = {"computer_id": self.free.id, "customer_name": "Иван", "hours": 1}

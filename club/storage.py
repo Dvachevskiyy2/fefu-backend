@@ -1,15 +1,14 @@
 from django.contrib.auth import get_user_model
-from django.db import connection
 
-from models import Booking, Computer
+from models import Booking, Computer, Tariff
 
 from .models import BookingRecord, ComputerRecord
 
 
 class DatabaseRepository:
-    def get(self, item_id, **filters):
+    def get(self, item_id, *, for_update=False, **filters):
         rows = self.table.objects.filter(pk=item_id, **filters)
-        if connection.in_atomic_block:
+        if for_update:
             rows = rows.select_for_update()
         row = rows.first()
         return None if row is None else self.to_domain(row)
@@ -50,13 +49,15 @@ class BookingRepository(DatabaseRepository):
         return Booking(
             row.pk, row.computer_id, row.customer_name, row.hours, row.total_price,
             owner_id=row.owner_id, needs_assignment=row.needs_assignment,
+            tariff=Tariff(row.tariff_type, row.hourly_price, row.max_hours),
             transfer_count=row.transfer_count, status=row.status,
         )
 
-    def create(self, computer_id, customer_name, hours, total_price, owner_id):
+    def create(self, computer_id, customer_name, hours, total_price, owner_id, tariff):
         row = self.table.objects.create(
             computer_id=computer_id, customer_name=customer_name, hours=hours,
             total_price=total_price, owner_id=owner_id,
+            tariff_type=tariff.type, hourly_price=tariff.hourly_price, max_hours=tariff.max_hours,
         )
         return self.to_domain(row)
 
@@ -68,6 +69,9 @@ class BookingRepository(DatabaseRepository):
             customer_name=booking.customer_name,
             hours=booking.hours,
             total_price=booking.total_price,
+            tariff_type=booking.tariff.type,
+            hourly_price=booking.tariff.hourly_price,
+            max_hours=booking.tariff.max_hours,
             transfer_count=booking.transfer_count,
             status=booking.status,
         )

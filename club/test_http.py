@@ -60,6 +60,7 @@ class CurlTests(LiveServerTestCase):
         booking = BookingRecord.objects.create(
             computer=pc, owner=legacy, needs_assignment=True, customer_name="Иван",
             hours=2, total_price=200, transfer_count=3,
+            tariff_type="Стандарт", hourly_price=100, max_hours=6,
         )
         result = subprocess.run(
             [bash, "--noprofile", "--norc", "requests.sh"],
@@ -173,6 +174,7 @@ class BookingHttpTests(LiveServerTestCase):
         booking = BookingRecord.objects.create(
             computer_id=pc.id, owner=legacy, needs_assignment=True, customer_name="Иван",
             hours=2, total_price=200, status="Завершено", transfer_count=3,
+            tariff_type="Стандарт", hourly_price=100, max_hours=6,
         )
         path = f"/bookings/{booking.pk}/assign"
         results = self.parallel_posts(
@@ -227,11 +229,24 @@ class BookingHttpTests(LiveServerTestCase):
         self.assertEqual(saved.computer_id, target.id if move[0] == 200 else source.id)
         self.assertEqual(self.service.filter_computers(status="Занят"), [])
 
+    def test_reading_in_transaction_does_not_block_updates(self):
+        pc = self.service.create_computer("PC", "Стандарт")
+        booking = self.service.create_booking(pc.id, "Иван", 1)
+        with transaction.atomic():
+            self.assertEqual(self.service.get_computer(pc.id).name, "PC")
+            self.assertEqual(self.service.get_booking(booking.id), booking)
+            code, _ = self.request("PATCH", f"/computers/{pc.id}", {"name": "PC-new"})
+            self.assertEqual(code, 200)
+            code, _ = self.request("PATCH", f"/bookings/{booking.id}", {"hours": 2})
+            self.assertEqual(code, 200)
+        self.assertEqual(self.service.get_computer(pc.id).name, "PC-new")
+        self.assertEqual(self.service.get_booking(booking.id).total_price, 200)
+
     def test_lock_timeout_does_not_create_a_booking_after_release(self):
         pc = self.service.create_computer("PC", "Стандарт")
         data = {"computer_id": pc.id, "customer_name": "Иван", "hours": 1}
         with transaction.atomic():
-            ComputerRecord.objects.select_for_update().get(pk=pc.id)
+            self.service.get_computer(pc.id, for_update=True)
             code, result = self.request("POST", "/bookings", data)
             self.assertEqual(code, 503)
             self.assertIn("error", result)

@@ -1,9 +1,16 @@
 from dataclasses import dataclass
 
 
+@dataclass(frozen=True, slots=True)
+class Tariff:
+    type: str
+    hourly_price: int
+    max_hours: int
+
+
 COMPUTER_TYPES = {
-    "Стандарт": {"hourly_price": 100, "max_hours": 6},
-    "Игровой": {"hourly_price": 200, "max_hours": 12}
+    "Стандарт": Tariff("Стандарт", 100, 6),
+    "Игровой": Tariff("Игровой", 200, 12),
 }
 
 
@@ -30,12 +37,16 @@ class Computer:
     status: str = "Доступен"
 
     @property
+    def tariff(self):
+        return COMPUTER_TYPES[self.type]
+
+    @property
     def hourly_price(self):
-        return COMPUTER_TYPES[self.type]["hourly_price"]
+        return self.tariff.hourly_price
 
     @property
     def max_hours(self):
-        return COMPUTER_TYPES[self.type]["max_hours"]
+        return self.tariff.max_hours
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +57,7 @@ class Booking:
     hours: int
     total_price: int
     owner_id: int
+    tariff: Tariff
     needs_assignment: bool = False
     transfer_count: int = 0
     status: str = "Активно"

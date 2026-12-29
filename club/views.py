@@ -178,6 +178,11 @@ def serialize_resource(resource):
             "customer_name": resource.customer_name,
             "hours": resource.hours,
             "total_price": resource.total_price,
+            "tariff": {
+                "type": resource.tariff.type,
+                "hourly_price": resource.tariff.hourly_price,
+                "max_hours": resource.tariff.max_hours,
+            },
             "transfer_count": resource.transfer_count,
             "status": resource.status,
         }

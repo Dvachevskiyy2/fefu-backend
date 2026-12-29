@@ -10,7 +10,7 @@ class InMemoryRepository:
         self._next_id += 1
         return item
 
-    def get(self, item_id):
+    def get(self, item_id, *, for_update=False):
         return self._items.get(item_id)
 
     def list(self):
@@ -42,8 +42,8 @@ class InMemoryBookingRepository(InMemoryRepository):
     def active_owner_exists(self, owner_id):
         return owner_id in self._active_user_ids
 
-    def get(self, item_id, owner_id=None):
-        booking = super().get(item_id)
+    def get(self, item_id, owner_id=None, *, for_update=False):
+        booking = super().get(item_id, for_update=for_update)
         if booking is not None and owner_id is not None and booking.owner_id != owner_id:
             return None
         return booking

@@ -2,7 +2,7 @@ import unittest
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError, replace
 
-from models import Actor, Booking, Computer, ValidationError
+from models import Actor, Booking, Computer, Tariff, ValidationError
 from repository import InMemoryBookingRepository, InMemoryComputerRepository
 from service import ForbiddenError, GameClubService, NotFoundError
 
@@ -148,6 +148,20 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.create_booking(999, "Иван", 1)
         self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
 
+    def test_occupied_computer_can_be_renamed_with_unchanged_type(self):
+        for computer_type in ("Стандарт", "Игровой"):
+            with self.subTest(computer_type=computer_type):
+                computer = self.computer(computer_type)
+                booking = self.service.create_booking(computer.id, "Иван", 2)
+                busy = self.service.get_computer(computer.id)
+
+                renamed = self.service.update_computer(computer.id, "PC-new", computer_type)
+                self.assertEqual(renamed, replace(busy, name="PC-new"))
+                self.assertEqual(self.service.get_computer(computer.id), renamed)
+                unchanged = self.service.update_computer(computer.id, computer_type=computer_type)
+                self.assertEqual(unchanged, renamed)
+                self.assertEqual(self.service.get_booking(booking.id), booking)
+
     def test_occupied_computer_cannot_be_booked_again_or_change_type(self):
         computer = self.computer()
         booking = self.service.create_booking(computer.id, "Иван", 1)
@@ -170,6 +184,17 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.update_booking(booking.id, "Пётр", 13)
         self.assertEqual(self.service.get_booking(booking.id), booking)
 
+    def test_finished_bookings_keep_their_tariff(self):
+        for finish in (self.service.complete_booking, self.service.cancel_booking):
+            with self.subTest(operation=finish.__name__):
+                computer = self.computer("Игровой")
+                booking = self.service.create_booking(computer.id, "Иван", 12)
+                finish(booking.id)
+                self.service.update_computer(computer.id, computer_type="Стандарт")
+                saved = self.service.get_booking(booking.id)
+                self.assertEqual(saved.tariff, Tariff("Игровой", 200, 12))
+                self.assertEqual(saved.total_price, 2400)
+
     def test_move_updates_computers_and_recalculates_price(self):
         previous = self.computer()
         target = self.computer("Игровой")
@@ -178,6 +203,7 @@ class GameClubServiceTests(unittest.TestCase):
         moved = self.service.move_booking(booking.id, target.id)
 
         self.assertEqual(moved.id, booking.id)
+        self.assertEqual(moved.tariff, Tariff("Игровой", 200, 12))
         self.assertEqual((moved.computer_id, moved.total_price, moved.transfer_count), (target.id, 800, 1))
         self.assertEqual(self.service.get_booking(booking.id), moved)
         self.assertEqual(self.service.get_computer(previous.id).status, "Доступен")
@@ -187,6 +213,7 @@ class GameClubServiceTests(unittest.TestCase):
         self.assertEqual(expanded.computer_id, target.id)
 
         moved_back = self.service.move_booking(booking.id, previous.id)
+        self.assertEqual(moved_back.tariff, Tariff("Стандарт", 100, 6))
         self.assertEqual(self.service.get_booking(booking.id), moved_back)
         self.assertEqual((moved_back.computer_id, moved_back.total_price, moved_back.transfer_count), (previous.id, 400, 2))
 

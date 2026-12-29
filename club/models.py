@@ -29,6 +29,9 @@ class BookingRecord(models.Model):
     customer_name = models.TextField()
     hours = models.PositiveIntegerField()
     total_price = models.PositiveIntegerField()
+    tariff_type = models.CharField(max_length=16)
+    hourly_price = models.PositiveIntegerField()
+    max_hours = models.PositiveIntegerField()
     transfer_count = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=16, default="Активно")
 

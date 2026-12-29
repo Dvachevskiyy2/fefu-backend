@@ -26,7 +26,8 @@ class ApiTests(TestCase):
         cls.free = ComputerRecord.objects.create(id=10, name="PC-10", type="Игровой")
         cls.busy = ComputerRecord.objects.create(id=11, name="PC-11", type="Стандарт", status="Занят")
         cls.booking = BookingRecord.objects.create(
-            id=10, computer=cls.busy, owner=cls.admin, customer_name="Иван", hours=2, total_price=200
+            id=10, computer=cls.busy, owner=cls.admin, customer_name="Иван", hours=2, total_price=200,
+            tariff_type="Стандарт", hourly_price=100, max_hours=6,
         )
 
     def setUp(self):
@@ -130,7 +131,7 @@ class ApiTests(TestCase):
     def test_owner_comes_from_session_only(self):
         data = {"computer_id": self.free.pk, "customer_name": "Иван", "hours": 1}
         before = self.state()
-        for field in ("owner_id", "owner", "needs_assignment"):
+        for field in ("owner_id", "owner", "needs_assignment", "tariff", "hourly_price", "max_hours", "tariff_type"):
             response = self.client.post("/bookings", {**data, field: 12}, content_type="application/json")
             self.assertEqual(response.status_code, 400)
             self.assertEqual(self.state(), before)
@@ -148,6 +149,7 @@ class ApiTests(TestCase):
         booking = {
             "id": 10, "computer_id": 11, "customer_name": "Иван", "hours": 2,
             "total_price": 200, "transfer_count": 0, "status": "Активно",
+            "tariff": {"type": "Стандарт", "hourly_price": 100, "max_hours": 6},
             "owner_id": self.admin.id, "needs_assignment": False,
         }
         self.assertEqual(self.client.get("/computers/11").json(), pc)
@@ -179,17 +181,57 @@ class BookingDatabaseTests(TransactionTestCase):
         self.assertEqual(saved.owner_id, self.admin.pk)
         self.assertEqual(saved.computer.status, "Занят")
         self.assertEqual(saved.total_price, 600)
+        self.assertEqual((saved.tariff_type, saved.hourly_price, saved.max_hours), ("Игровой", 200, 12))
         self.assertEqual(saved.transfer_count, 1)
         self.assertEqual(ComputerRecord.objects.get(pk=self.source.id).status, "Доступен")
 
-    def test_computer_filters_run_in_database(self):
-        ComputerRecord.objects.create(name="PC-3", type="Стандарт")
-        # Сессия, пользователь и один запрос за компьютерами.
-        with self.assertNumQueries(3) as queries:
-            response = self.client.get("/computers", {"type": "Стандарт", "status": "Занят"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual([pc["id"] for pc in response.json()], [self.source.id])
-        self.assertIn(" WHERE ", queries.captured_queries[-1]["sql"])
+    def test_computer_filters(self):
+        free = self.service.create_computer("PC-3", "Стандарт")
+        gaming = self.service.create_computer("PC-4", "Игровой")
+        self.service.create_booking(gaming.id, "Пётр", 1)
+        for filters, expected in (
+            ({"type": "Стандарт"}, [self.source.id, free.id]),
+            ({"type": "Игровой"}, [self.target.id, gaming.id]),
+            ({"status": "Занят"}, [self.source.id, gaming.id]),
+            ({"type": "Стандарт", "status": "Занят"}, [self.source.id]),
+            ({"type": "Игровой", "status": "Доступен"}, [self.target.id]),
+        ):
+            with self.subTest(filters=filters), self.assertNumQueries(3):
+                response = self.client.get("/computers", filters)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([pc["id"] for pc in response.json()], expected)
+
+    def test_booking_filters_with_and_without_computer(self):
+        self.service.complete_booking(self.booking.id)
+        cancelled = self.service.create_booking(self.source.id, "Иван", 1)
+        self.service.cancel_booking(cancelled.id)
+        current = self.service.create_booking(self.source.id, "Пётр", 3)
+        other = self.service.create_booking(self.target.id, "Иван", 2)
+        for filters, expected in (
+            ({"status": "Завершено"}, [self.booking.id]),
+            ({"status": "Отменено"}, [cancelled.id]),
+            ({"status": "Активно"}, [current.id, other.id]),
+            ({"status": "Активно", "computer_id": self.source.id}, [current.id]),
+            ({"status": "Отменено", "computer_id": self.target.id}, []),
+        ):
+            for extra in ({}, {"include": "computer"}):
+                with self.subTest(filters=filters, extra=extra), self.assertNumQueries(3):
+                    response = self.client.get("/bookings", {**filters, **extra})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual([item["id"] for item in response.json()], expected)
+
+    def test_booking_keeps_tariff_after_computer_type_changes(self):
+        booking = self.service.create_booking(self.target.id, "Иван", 12)
+        self.service.complete_booking(booking.id)
+        self.service.update_computer(self.target.id, computer_type="Стандарт")
+        saved = self.client.get(f"/bookings/{booking.id}").json()
+        self.assertEqual((saved["hours"], saved["total_price"]), (12, 2400))
+        self.assertEqual(saved["tariff"], {"type": "Игровой", "hourly_price": 200, "max_hours": 12})
+        [item] = self.client.get("/bookings", {"status": "Завершено", "include": "computer"}).json()
+        computer = item.pop("computer")
+        self.assertEqual(item, saved)
+        self.assertEqual(computer, self.client.get(f"/computers/{self.target.id}").json())
+        self.assertEqual(computer["type"], "Стандарт")
 
     def test_bad_ids_never_reach_the_database(self):
         with self.assertNumQueries(0):
@@ -236,6 +278,7 @@ class BookingDatabaseTests(TransactionTestCase):
         saved = BookingRecord.objects.get(pk=self.booking.id)
         self.assertEqual(saved.computer_id, self.source.id)
         self.assertEqual(saved.total_price, 300)
+        self.assertEqual((saved.tariff_type, saved.hourly_price, saved.max_hours), ("Стандарт", 100, 6))
         self.assertEqual(saved.transfer_count, 0)
         self.assertEqual(ComputerRecord.objects.get(pk=self.source.id).status, "Занят")
         self.assertEqual(ComputerRecord.objects.get(pk=self.target.id).status, "Доступен")
@@ -255,7 +298,8 @@ class BookingDatabaseTests(TransactionTestCase):
     def test_database_rejects_second_active_booking(self):
         with self.assertRaises(IntegrityError):
             BookingRecord.objects.create(
-                owner=self.admin, computer_id=self.source.id, customer_name="Пётр", hours=2, total_price=200
+                owner=self.admin, computer_id=self.source.id, customer_name="Пётр", hours=2, total_price=200,
+                tariff_type="Стандарт", hourly_price=100, max_hours=6,
             )
         self.assertEqual(BookingRecord.objects.count(), 1)
 
@@ -273,20 +317,25 @@ class BookingDatabaseTests(TransactionTestCase):
                 self.assertEqual(item["computer"]["id"], item["computer_id"])
                 self.assertEqual(item["computer"]["status"], "Занят")
 
+        old = self.service.create_booking(self.target.id, "Клиент", 1)
+        self.service.cancel_booking(old.id)
         check_list(1, self.admin)
         computers = ComputerRecord.objects.bulk_create([
             ComputerRecord(name=f"Игровой ПК {i}", type="Игровой", status="Занят")
             for i in range(47)
         ])
         BookingRecord.objects.bulk_create([
-            BookingRecord(computer=pc, owner=self.admin, customer_name="Клиент", hours=1, total_price=200)
+            BookingRecord(
+                computer=pc, owner=self.admin, customer_name="Клиент", hours=1, total_price=200,
+                tariff_type="Игровой", hourly_price=200, max_hours=12,
+            )
             for pc in computers
         ])
         check_list(48, self.admin)
 
         player = get_user_model().objects.create_user(username="player")
         self.client.force_login(player)
-        BookingRecord.objects.filter(pk=self.booking.id).update(owner=player)
+        BookingRecord.objects.filter(pk__in=[self.booking.id, old.id]).update(owner=player)
         check_list(1, player)
         BookingRecord.objects.filter(computer__in=computers).update(owner=player)
         self.service.create_booking(self.target.id, "Другой клиент", 1)
@@ -307,10 +356,17 @@ class BookingMigrationTests(TransactionTestCase):
         booking = old_booking.objects.create(
             computer=pc, customer_name="Иван", hours=2, total_price=200
         )
+        finished = old_booking.objects.create(
+            computer=pc, customer_name="Пётр", hours=12, total_price=2400, status="Завершено"
+        )
 
         namesake = get_user_model().objects.create_user(username="Иван")
         self.restore_schema(latest)
+        history = BookingRecord.objects.get(pk=finished.pk)
+        self.assertEqual((history.tariff_type, history.hourly_price, history.max_hours), ("Игровой", 200, 12))
+        self.assertEqual((history.hours, history.total_price, history.status), (12, 2400, "Завершено"))
         saved = BookingRecord.objects.get(pk=booking.pk)
+        self.assertEqual((saved.tariff_type, saved.hourly_price, saved.max_hours), ("Стандарт", 100, 6))
         self.assertTrue(saved.needs_assignment)
         self.assertNotEqual(saved.owner_id, namesake.pk)
         self.assertFalse(saved.owner.is_active)

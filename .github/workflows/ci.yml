@@ -40,7 +40,7 @@ jobs:
         run: python -m compileall -q -f club ci *.py 2>&1 | tee reports/compile.log
 
       - name: Юнит-тесты
-        run: python -m xmlrunner -v -o reports/unit test_service 2>&1 | tee reports/unit.log
+        run: python -m ci.unit 2>&1 | tee reports/unit.log
 
       - name: Интеграционные тесты с PostgreSQL 18
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
@@ -50,6 +50,12 @@ jobs:
         if: ${{ always() && steps.compile.outcome == 'success' }}
         run: python ci/summary.py >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Сборка приложения
+        run: python ci/build.py
+
+      - name: Проверка миграций и API из архива на пустой базе
+        run: python -m ci.check_archive 2>&1 | tee reports/archive.log
+
       - name: Сохранение отчётов
         if: always()
         uses: actions/upload-artifact@v7
@@ -57,15 +63,6 @@ jobs:
           name: test-reports
           path: reports/
           if-no-files-found: error
-
-      - name: Сборка приложения
-        run: python ci/build.py
-
-      - name: Проверка архива без исходников и установленных пакетов
-        working-directory: ${{ runner.temp }}
-        run: |
-          cp "$GITHUB_WORKSPACE/dist/club.pyz" .
-          python -I -S club.pyz check
 
       - name: Сохранение приложения
         uses: actions/upload-artifact@v7

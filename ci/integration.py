@@ -1,14 +1,15 @@
 import os
-import secrets
 
 from django.conf import settings
 from django.core.management import execute_from_command_line
-from testcontainers.community.postgres import PostgresContainer
+
+from .database import postgres
+from .summary import prepare_reports
 
 
-def run_tests():
+def run_tests(output):
     os.environ["DJANGO_SETTINGS_MODULE"] = "club.settings"
-    settings.TEST_OUTPUT_DIR = "reports/integration"
+    settings.TEST_OUTPUT_DIR = str(output)
     settings.TEST_OUTPUT_VERBOSE = 2
     settings.TEST_RUNNER = "xmlrunner.extra.djangotestrunner.XMLTestRunner"
     execute_from_command_line(["manage.py", "makemigrations", "--check", "--dry-run"])
@@ -16,14 +17,7 @@ def run_tests():
 
 
 if __name__ == "__main__":
-    with PostgresContainer(
-        "postgres:18", username="club", password=secrets.token_urlsafe(24), dbname="club", driver=None
-    ) as db:
-        os.environ.update(
-            POSTGRES_HOST=db.get_container_host_ip(),
-            POSTGRES_PORT=str(db.get_exposed_port(5432)),
-            POSTGRES_DB=db.dbname,
-            POSTGRES_USER=db.username,
-            POSTGRES_PASSWORD=db.password,
-        )
-        run_tests()
+    output = prepare_reports("integration")
+    with postgres() as database:
+        os.environ.update(database)
+        run_tests(output)

@@ -41,13 +41,19 @@ API для бронирования компьютеров на Django и Postgr
 uv sync --locked --group ci --python 3.13.18
 source .venv/bin/activate
 python -m compileall -q -f club ci *.py
-python -m xmlrunner -v -o reports/unit test_service
+python -m ci.unit
 python -m ci.integration
+python ci/summary.py
 python ci/build.py
+python -m ci.check_archive
 ```
 
-Для интеграционных тестов Testcontainers запускает отдельный PostgreSQL 18.
-В тестах API выполняется и `requests.sh`. Результат сборки находится в `dist/club.pyz`.
+Юнит-тесты ищутся в файлах `test*.py` в корне проекта и каталоге `tests/`.
+Интеграционные тесты находятся в `club/`. Каждый запуск обновляет XML своей группы.
+
+Для интеграционных тестов и проверки `dist/club.pyz` Testcontainers запускает
+отдельные экземпляры PostgreSQL 18. Проверка архива запускает сервер в пустой папке,
+сверяет применённые миграции и выполняет HTTP-запросы из `requests.sh`.
 
 CI запускается при создании и обновлении PR в `main` и при каждом push в `main`.
 В сводке запуска видны результаты тестов. XML и логи доступны в артефакте

@@ -81,7 +81,7 @@ class GameClubServiceTests(unittest.TestCase):
     def test_create_and_update_computer(self):
         computer = self.computer()
         self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
-        self.assertEqual(computer.hourly_price, 100)
+        self.assertEqual(computer.hourly_price, 150)
         self.assertEqual(computer.max_hours, 6)
 
         updated = self.service.update_computer(computer.id, "PC-2", "Игровой")

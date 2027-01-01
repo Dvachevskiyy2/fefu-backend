@@ -37,7 +37,7 @@ jobs:
 
       - name: Компиляция
         id: compile
-        run: python -m compileall -q -f club ci *.py 2>&1 | tee reports/compile.log
+        run: python -m compileall -q -f club ci tests *.py 2>&1 | tee reports/compile.log
 
       - name: Юнит-тесты
         run: python -m ci.unit 2>&1 | tee reports/unit.log

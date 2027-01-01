@@ -24,6 +24,7 @@ API для бронирования компьютеров на Django и Postgr
    ```
 
 Сервер применит миграции и запустится на `http://127.0.0.1:8000`.
+Если несколько серверов запускаются на одной базе, они применяют миграции по очереди.
 Проверить запуск можно командой `curl http://127.0.0.1:8000/auth/csrf`.
 Для создания администратора в другом терминале выполните `python3.13 club.pyz createsuperuser`.
 
@@ -40,7 +41,7 @@ API для бронирования компьютеров на Django и Postgr
 ```bash
 uv sync --locked --group ci --python 3.13.18
 source .venv/bin/activate
-python -m compileall -q -f club ci *.py
+python -m compileall -q -f club ci tests *.py
 python -m ci.unit
 python -m ci.integration
 python ci/summary.py
@@ -48,8 +49,9 @@ python ci/build.py
 python -m ci.check_archive
 ```
 
-Юнит-тесты ищутся в файлах `test*.py` в корне проекта и каталоге `tests/`.
+Юнит-тесты на `unittest` ищутся в файлах `test*.py` в корне проекта и во всех подпапках `tests/`.
 Интеграционные тесты находятся в `club/`. Каждый запуск обновляет XML своей группы.
+Сводка сверяет список XML и число тестов с данными запуска в `manifest.json`.
 
 Для интеграционных тестов и проверки `dist/club.pyz` Testcontainers запускает
 отдельные экземпляры PostgreSQL 18. Проверка архива запускает сервер в пустой папке,

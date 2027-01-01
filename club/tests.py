@@ -7,6 +7,7 @@ if not os.environ.get("DJANGO_SETTINGS_MODULE"):
     raise unittest.SkipTest("Тесты с PostgreSQL запускаются через python manage.py test")
 
 from django.contrib.auth import get_user_model
+from django.core.management import CommandError, call_command
 from django.db import IntegrityError, OperationalError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
@@ -15,8 +16,29 @@ from django.test import TestCase, TransactionTestCase
 from models import Actor, ValidationError
 from service import GameClubService
 
+from .management.commands.migrate import MIGRATION_LOCK, MigrateCommand
 from .models import BookingRecord, ComputerRecord
 from .storage import BookingRepository, ComputerRepository
+
+
+class MigrationLockTests(TransactionTestCase):
+    def test_migrate_waits_and_releases_lock_after_error(self):
+        other = connection.copy()
+        self.addCleanup(other.close)
+        with other.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_lock(%s)", [MIGRATION_LOCK])
+
+            def finish_first_migration(_):
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [MIGRATION_LOCK])
+
+            with patch("club.management.commands.migrate.sleep", side_effect=finish_first_migration) as wait:
+                with patch.object(MigrateCommand, "handle", side_effect=CommandError("test")):
+                    with self.assertRaisesMessage(CommandError, "test"):
+                        call_command("migrate", interactive=False)
+                wait.assert_called_once()
+
+            cursor.execute("SELECT pg_try_advisory_lock(%s)", [MIGRATION_LOCK])
+            self.assertTrue(cursor.fetchone()[0])
 
 
 class ApiTests(TestCase):

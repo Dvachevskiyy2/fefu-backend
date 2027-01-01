@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Установка зависимостей
+        run: |
+          mkdir -p reports
+          uv sync --locked --group ci --python 3.13.18 2>&1 | tee reports/install.log
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Компиляция
+        id: compile
+        run: python -m compileall -q -f club ci *.py 2>&1 | tee reports/compile.log
+
+      - name: Юнит-тесты
+        run: python -m ci.unit 2>&1 | tee reports/unit.log
+
+      - name: Интеграционные тесты с PostgreSQL 18
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: python -m ci.integration 2>&1 | tee reports/integration.log
+
+      - name: Итоги тестов
+        if: ${{ always() && steps.compile.outcome == 'success' }}
+        run: python ci/summary.py >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Сборка приложения
+        run: python ci/build.py
+
+      - name: Проверка миграций и API из архива на пустой базе
+        run: python -m ci.check_archive 2>&1 | tee reports/archive.log
+
+      - name: Сохранение отчётов
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: reports/
+          if-no-files-found: error
+
+      - name: Сохранение приложения
+        uses: actions/upload-artifact@v7
+        with:
+          name: club-linux-x86_64-py313
+          path: dist/club.pyz
+          if-no-files-found: error
